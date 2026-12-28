@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/braggsystems/shadowbrake/blob/main/SECURITY.md
+    about: Report security issues privately.
+  - name: Bragg Systems
+    url: https://braggsystems.com
+    about: Questions about support, rollout, or enterprise use.

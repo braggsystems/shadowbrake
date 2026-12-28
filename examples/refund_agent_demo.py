@@ -14,14 +14,21 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
+from typing import Any
 
-from shadowbrake import Harness, KillSwitchActiveError, PolicyEngine, PolicyViolationError, ShadowResult
+from shadowbrake import (
+    Harness,
+    KillSwitchActiveError,
+    PolicyEngine,
+    PolicyViolationError,
+    ShadowResult,
+)
 from shadowbrake.audit import burn_in_report, format_report
 
 
 class Store:
     def __init__(self) -> None:
-        self.refunds: list[dict] = []
+        self.refunds: list[dict[str, Any]] = []
         self.orders = {
             "ord_1042": {"customer": "Maya", "total_usd": 48.00, "status": "delivered"},
             "ord_1043": {"customer": "Owen", "total_usd": 120.00, "status": "delivered"},
@@ -47,11 +54,11 @@ def main() -> None:
     )
 
     @harness.tool(mode="read", cost_usd=0.0)
-    def lookup_order(order_id: str) -> dict:
+    def lookup_order(order_id: str) -> dict[str, Any]:
         return dict(store.orders[order_id])
 
     @harness.tool(mode="write", cost_usd=0.20)
-    def issue_refund(order_id: str, amount_usd: float, reason: str) -> dict:
+    def issue_refund(order_id: str, amount_usd: float, reason: str) -> dict[str, Any]:
         record = {"order_id": order_id, "amount_usd": amount_usd, "reason": reason}
         store.refunds.append(record)
         return {"refunded": True, **record}
@@ -65,7 +72,7 @@ def main() -> None:
     print(f"   lookup_order -> {order}")
 
     print("2) Refund write is intercepted; store is unchanged")
-    result = issue_refund("ord_1042", 48.00, "damaged item")
+    result: object = issue_refund("ord_1042", 48.00, "damaged item")
     assert isinstance(result, ShadowResult)
     print(f"   issue_refund -> intercepted={result.intercepted} executed={result.executed}")
     print(f"   diff preview: {result.diff_preview}")
@@ -86,8 +93,9 @@ def main() -> None:
     # Ceiling is $1.00. A $0.80 write is fine; a following $0.80 write exceeds it.
     issue_refund("ord_1043", 10.00, "late delivery")
     try:
+
         @harness.tool(mode="write", cost_usd=0.80, name="issue_refund_expensive")
-        def issue_refund_expensive(order_id: str, amount_usd: float) -> dict:
+        def issue_refund_expensive(order_id: str, amount_usd: float) -> dict[str, Any]:
             store.refunds.append({"order_id": order_id, "amount_usd": amount_usd})
             return {"refunded": True}
 
@@ -132,11 +140,11 @@ def main() -> None:
     )
 
     @clean.tool(mode="read")
-    def clean_lookup(order_id: str) -> dict:
+    def clean_lookup(order_id: str) -> dict[str, Any]:
         return dict(store.orders[order_id])
 
     @clean.tool(mode="write", cost_usd=0.20)
-    def clean_refund(order_id: str, amount_usd: float) -> dict:
+    def clean_refund(order_id: str, amount_usd: float) -> dict[str, Any]:
         store.refunds.append({"order_id": order_id, "amount_usd": amount_usd})
         return {"refunded": True}
 

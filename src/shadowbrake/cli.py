@@ -1,102 +1,130 @@
-"""Command-line interface for Shadowbrake."""
+"""Command-line interface for Shadowbrake.
+
+Exit codes: 0 success, 1 a failed check or runtime error, 2 usage error or missing input.
+"""
 
 from __future__ import annotations
 
 import argparse
 import json
 import sys
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
+from . import __version__
 from .audit import AuditLog, burn_in_report, format_report, verify_chain
+from .errors import AuditLogError, ShadowbrakeError
 from .killswitch import DEFAULT_KILL_PATH, KillSwitch
 from .mcp_proxy import run_mcp_proxy
 
+__all__ = ["build_parser", "main"]
+
 DEFAULT_AUDIT = ".shadowbrake/audit.jsonl"
+EXIT_OK = 0
+EXIT_FAILURE = 1
+EXIT_USAGE = 2
 
 
 def _kill(path: str | None) -> KillSwitch:
     return KillSwitch(path or DEFAULT_KILL_PATH)
 
 
+def _emit_json(payload: Any) -> None:
+    print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+
+
 def cmd_status(args: argparse.Namespace) -> int:
-    ks = _kill(args.kill_path)
-    info = ks.status()
+    info = _kill(args.kill_path).status()
     audit_path = Path(args.audit)
-    rows = AuditLog(audit_path).read()
-    runs = []
-    for row in rows:
-        rid = row.get("run_id")
-        if rid and rid not in runs:
-            runs.append(rid)
+    integrity: dict[str, Any]
+    if audit_path.exists():
+        integrity = verify_chain(audit_path)
+    else:
+        integrity = {"ok": None, "records": 0, "error": "no audit log"}
+    try:
+        rows = AuditLog(audit_path).read()
+    except AuditLogError:
+        rows = []
+    runs: list[str] = []
     outcomes: dict[str, int] = {}
     for row in rows:
+        rid = row.get("run_id")
+        if rid and str(rid) not in runs:
+            runs.append(str(rid))
         outcome = str(row.get("outcome") or "unknown")
         outcomes[outcome] = outcomes.get(outcome, 0) + 1
-    integrity = verify_chain(audit_path) if audit_path.exists() else {"ok": None, "records": 0, "error": "no audit log"}
-    payload = {
-        "kill_switch": info,
-        "audit_path": str(audit_path),
-        "audit_records": len(rows),
-        "recent_runs": runs[-5:],
-        "outcomes": outcomes,
-        "hash_chain_ok": integrity.get("ok"),
-    }
+    chain = integrity.get("ok")
+    code = EXIT_FAILURE if chain is False else EXIT_OK
     if args.json:
-        print(json.dumps(payload, indent=2))
-        return 0
-    state = "ACTIVE" if info["active"] else "off"
-    print(f"Kill switch: {state}")
+        _emit_json(
+            {
+                "kill_switch": info,
+                "audit_path": str(audit_path),
+                "audit_records": len(rows),
+                "recent_runs": runs[-5:],
+                "outcomes": outcomes,
+                "hash_chain_ok": chain,
+            }
+        )
+        return code
+    print(f"Kill switch: {'ACTIVE' if info['active'] else 'off'}")
     if info["active"]:
         print(f"  source: {info.get('source')}")
         print(f"  reason: {info.get('reason')}")
     print(f"Kill switch file: {info['path']}")
     print(f"Audit log: {audit_path} ({len(rows)} records)")
-    print(f"Recent runs: {', '.join(str(r) for r in runs[-5:]) or '-'}")
+    print(f"Recent runs: {', '.join(runs[-5:]) or '-'}")
     if outcomes:
         print("Outcomes:")
         for key in sorted(outcomes):
             print(f"  {key}: {outcomes[key]}")
-    chain = integrity.get("ok")
     print(f"Hash chain: {'VALID' if chain else ('n/a' if chain is None else 'INVALID')}")
-    return 0
+    return code
 
 
 def cmd_kill(args: argparse.Namespace) -> int:
     ks = _kill(args.kill_path)
     ks.trip(args.reason)
-    print(f"Kill switch tripped: {args.reason}")
-    print(f"State file: {ks.path}")
-    return 0
+    if args.json:
+        _emit_json(ks.status())
+    else:
+        print(f"Kill switch tripped: {args.reason}")
+        print(f"State file: {ks.path}")
+    return EXIT_OK
 
 
 def cmd_resume(args: argparse.Namespace) -> int:
     ks = _kill(args.kill_path)
     ks.resume()
+    info = ks.status()
+    code = EXIT_FAILURE if info["active"] else EXIT_OK
+    if args.json:
+        _emit_json(info)
+        return code
     print("Kill switch cleared.")
-    if ks.is_active():
-        info = ks.status()
+    if info["active"]:
         print(f"Still active via {info.get('source')}: {info.get('reason')}")
-        return 1
-    return 0
+    return code
 
 
 def cmd_inspect(args: argparse.Namespace) -> int:
     path = Path(args.audit)
     if not path.exists():
         print(f"audit log not found: {path}", file=sys.stderr)
-        return 2
+        return EXIT_USAGE
     rows = AuditLog(path).read()
     interesting = [
         row
         for row in rows
-        if row.get("outcome") in {"shadow_intercepted", "policy_blocked", "kill_blocked"}
+        if row.get("outcome") in ("shadow_intercepted", "policy_blocked", "kill_blocked", "error")
     ]
     if args.json:
-        print(json.dumps(interesting, indent=2))
-        return 0
+        _emit_json(interesting)
+        return EXIT_OK
     if not interesting:
         print("No intercepted writes or policy/kill blocks.")
-        return 0
+        return EXIT_OK
     for row in interesting:
         print(
             f"#{row.get('seq')} run={row.get('run_id')} {row.get('outcome')} "
@@ -104,27 +132,31 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         )
         if row.get("arguments") is not None:
             print(f"  args: {json.dumps(row.get('arguments'), default=str)}")
-        policy = row.get("policy") or {}
-        if policy.get("reasons"):
-            print(f"  policy: {'; '.join(policy['reasons'])}")
+        policy = row.get("policy")
+        if isinstance(policy, dict) and policy.get("reasons"):
+            print(f"  policy: {'; '.join(str(r) for r in policy['reasons'])}")
         if row.get("diff_preview"):
             print(f"  diff: {json.dumps(row.get('diff_preview'), default=str)}")
         if row.get("error"):
             print(f"  error: {row.get('error')}")
-    return 0
+    return EXIT_OK
 
 
 def cmd_report(args: argparse.Namespace) -> int:
     path = Path(args.audit)
     if not path.exists():
         print(f"audit log not found: {path}", file=sys.stderr)
-        return 2
+        return EXIT_USAGE
     report = burn_in_report(path)
     if args.json:
-        print(json.dumps(report, indent=2))
+        _emit_json(report)
     else:
         print(format_report(report))
-    return 0 if report["integrity"].get("ok") else 1
+    return EXIT_OK if report["integrity"].get("ok") else EXIT_FAILURE
+
+
+def _split_names(value: str | None) -> list[str]:
+    return [t.strip() for t in (value or "").split(",") if t.strip()]
 
 
 def cmd_mcp_wrap(args: argparse.Namespace) -> int:
@@ -133,16 +165,15 @@ def cmd_mcp_wrap(args: argparse.Namespace) -> int:
         command = command[1:]
     if not command:
         print("mcp-wrap requires a server command after --", file=sys.stderr)
-        return 2
-    write_tools = [t.strip() for t in (args.write_tools or "").split(",") if t.strip()]
-    read_tools = [t.strip() for t in (args.read_tools or "").split(",") if t.strip()]
+        return EXIT_USAGE
+    kill_path = args.kill_path or str(Path(args.audit).parent / "killswitch")
     return run_mcp_proxy(
         command,
         mode=args.mode,
-        write_tools=write_tools,
-        read_tools=read_tools,
+        write_tools=_split_names(args.write_tools),
+        read_tools=_split_names(args.read_tools),
         audit_path=args.audit,
-        kill_switch=KillSwitch(args.kill_path or DEFAULT_KILL_PATH),
+        kill_switch=KillSwitch(kill_path),
         block_reads_on_kill=args.block_reads_on_kill,
     )
 
@@ -152,49 +183,63 @@ def build_parser() -> argparse.ArgumentParser:
         prog="shadowbrake",
         description="Shadow-mode, policy, and kill-switch harness for production AI agents.",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command_name", required=True)
 
+    def common(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--kill-path", default=None, help="kill-switch state file")
+        p.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+
     status = sub.add_parser("status", help="Show kill-switch state and audit stats")
-    status.add_argument("--audit", default=DEFAULT_AUDIT)
-    status.add_argument("--kill-path", default=None)
-    status.add_argument("--json", action="store_true")
+    status.add_argument("--audit", default=DEFAULT_AUDIT, help="audit log path")
+    common(status)
     status.set_defaults(func=cmd_status)
 
     kill = sub.add_parser("kill", help="Trip the kill switch")
-    kill.add_argument("--reason", default="manual")
-    kill.add_argument("--kill-path", default=None)
+    kill.add_argument("--reason", default="manual", help="why the kill switch was tripped")
+    common(kill)
     kill.set_defaults(func=cmd_kill)
 
     resume = sub.add_parser("resume", help="Clear the kill switch file")
-    resume.add_argument("--kill-path", default=None)
+    common(resume)
     resume.set_defaults(func=cmd_resume)
 
     inspect = sub.add_parser("inspect", help="Pretty-print intercepted writes and blocks")
-    inspect.add_argument("audit")
-    inspect.add_argument("--json", action="store_true")
+    inspect.add_argument("audit", help="audit log path")
+    inspect.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     inspect.set_defaults(func=cmd_inspect)
 
     report = sub.add_parser("report", help="Burn-in readiness report and hash-chain verification")
-    report.add_argument("audit")
-    report.add_argument("--json", action="store_true")
+    report.add_argument("audit", help="audit log path")
+    report.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     report.set_defaults(func=cmd_report)
 
     wrap = sub.add_parser("mcp-wrap", help="Wrap an MCP stdio server and shadow write tools")
-    wrap.add_argument("--write-tools", default="", help="Comma-separated tool names to treat as writes")
-    wrap.add_argument("--read-tools", default="", help="Comma-separated tool names to treat as reads")
+    wrap.add_argument(
+        "--write-tools", default="", help="Comma-separated tool names to treat as writes"
+    )
+    wrap.add_argument(
+        "--read-tools", default="", help="Comma-separated tool names to treat as reads"
+    )
     wrap.add_argument("--mode", default="shadow", choices=["shadow", "enforce", "live"])
-    wrap.add_argument("--audit", default=DEFAULT_AUDIT)
-    wrap.add_argument("--kill-path", default=None)
+    wrap.add_argument("--audit", default=DEFAULT_AUDIT, help="audit log path")
+    wrap.add_argument("--kill-path", default=None, help="kill-switch state file")
     wrap.add_argument("--block-reads-on-kill", action="store_true")
     wrap.add_argument("command", nargs=argparse.REMAINDER)
     wrap.set_defaults(func=cmd_mcp_wrap)
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args) or 0)
+    try:
+        return int(args.func(args) or 0)
+    except (ShadowbrakeError, OSError) as exc:
+        print(f"shadowbrake: error: {exc}", file=sys.stderr)
+        return EXIT_FAILURE
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":

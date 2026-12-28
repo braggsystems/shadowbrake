@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
+from ._io import atomic_write_text
 from .errors import KillSwitchActiveError
+
+__all__ = ["DEFAULT_KILL_PATH", "ENV_VAR", "KillSwitch"]
 
 DEFAULT_KILL_PATH = ".shadowbrake/killswitch"
 ENV_VAR = "SHADOWBRAKE_KILL"
@@ -23,73 +28,99 @@ class KillSwitch:
     """Trip and inspect the kill switch.
 
     Active when any of these is true:
+
     - the state file exists
     - SHADOWBRAKE_KILL is 1/true/yes/on
-    - trip() was called on this instance (programmatic)
+    - trip(persist=False) was called on this instance
     """
 
-    def __init__(self, path: str | os.PathLike[str] | None = None, env_var: str = ENV_VAR):
+    def __init__(self, path: str | os.PathLike[str] | None = None, env_var: str = ENV_VAR) -> None:
         self.path = Path(path) if path is not None else Path(DEFAULT_KILL_PATH)
         self.env_var = env_var
+        self._lock = threading.Lock()
         self._programmatic = False
         self._programmatic_reason: str | None = None
 
     def trip(self, reason: str = "manual", *, persist: bool = True) -> None:
-        self._programmatic = True
-        self._programmatic_reason = reason
-        if persist:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            payload = {
-                "active": True,
-                "reason": reason,
-                "tripped_at": datetime.now(timezone.utc).isoformat(),
-            }
-            self.path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        """Activate the kill switch.
+
+        A persisted trip lives in the state file, so "shadowbrake resume" from
+        another process can clear it. persist=False trips only this instance.
+        """
+        with self._lock:
+            if persist:
+                payload = {
+                    "active": True,
+                    "reason": reason,
+                    "tripped_at": datetime.now(timezone.utc).isoformat(),
+                }
+                atomic_write_text(self.path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            else:
+                self._programmatic = True
+                self._programmatic_reason = reason
 
     def resume(self) -> None:
-        self._programmatic = False
-        self._programmatic_reason = None
-        if self.path.exists():
-            self.path.unlink()
+        """Clear the in-process trip and remove the state file."""
+        with self._lock:
+            self._programmatic = False
+            self._programmatic_reason = None
+            self.path.unlink(missing_ok=True)
 
-    def status(self) -> dict:
-        file_active = self.path.exists()
+    def _file_active(self) -> bool:
+        try:
+            os.lstat(self.path)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError:
+            # Fail closed when the state file cannot be inspected.
+            return True
+        return True
+
+    def status(self) -> dict[str, Any]:
+        """Return a snapshot of every kill-switch source."""
+        with self._lock:
+            programmatic = self._programmatic
+            programmatic_reason = self._programmatic_reason
+        file_active = self._file_active()
         env_active = _truthy(os.environ.get(self.env_var))
-        reason = None
-        tripped_at = None
-        source = None
+        reason: Any = None
+        tripped_at: Any = None
+        sources: list[str] = []
         if file_active:
-            source = "file"
+            sources.append("file")
             try:
                 data = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                reason = "kill switch file present"
+            else:
                 if isinstance(data, dict):
                     reason = data.get("reason")
                     tripped_at = data.get("tripped_at")
-            except (OSError, json.JSONDecodeError):
-                reason = "kill switch file present"
+                else:
+                    reason = "kill switch file present"
         if env_active:
-            source = "env" if source is None else f"{source}+env"
+            sources.append("env")
             reason = reason or f"{self.env_var} is set"
-        if self._programmatic:
-            source = "programmatic" if source is None else f"{source}+programmatic"
-            reason = reason or self._programmatic_reason
-        active = file_active or env_active or self._programmatic
+        if programmatic:
+            sources.append("programmatic")
+            reason = reason or programmatic_reason
         return {
-            "active": active,
-            "source": source,
+            "active": bool(sources),
+            "source": "+".join(sources) or None,
             "reason": reason,
             "tripped_at": tripped_at,
             "path": str(self.path),
             "env_var": self.env_var,
             "file_active": file_active,
             "env_active": env_active,
-            "programmatic": self._programmatic,
+            "programmatic": programmatic,
         }
 
     def is_active(self) -> bool:
         return bool(self.status()["active"])
 
     def check(self) -> None:
+        """Raise KillSwitchActiveError if the switch is active."""
         info = self.status()
         if info["active"]:
             reason = info.get("reason") or "kill switch active"

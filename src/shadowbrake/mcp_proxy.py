@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import subprocess
 import sys
 import threading
-from typing import Any, BinaryIO, Iterable
+from collections.abc import Iterable
+from pathlib import Path
+from typing import IO, Any, Literal
 
-from .audit import AuditLog
+from .audit import AuditLog, json_safe
+from .errors import AuditLogError, ConfigurationError
 from .killswitch import KillSwitch
-from .policy import PolicyEngine
+from .policy import PolicyEngine, _redact
+
+__all__ = ["MCPShadowProxy", "classify_tool", "run_mcp_proxy"]
 
 WRITE_PREFIXES = (
     "create_",
@@ -43,13 +50,23 @@ READ_PREFIXES = (
     "query_",
 )
 
+_WRITE_TOKENS = ("create_", "delete_", "update_", "send_", "refund_", "drop_")
+_HEADER_PREFIXES = (b"content-length:", b"content-type:")
+MAX_MESSAGE_BYTES = 16 * 1024 * 1024
+
+PARSE_ERROR = -32700
+INVALID_REQUEST = -32600
+INVALID_PARAMS = -32602
+INTERNAL_ERROR = -32603
+BLOCKED_ERROR = -32001
+
 
 def classify_tool(
     name: str,
     *,
     write_tools: Iterable[str] | None = None,
     read_tools: Iterable[str] | None = None,
-) -> str:
+) -> Literal["read", "write"]:
     """Return 'write' or 'read'. Explicit lists win. Unknown tools are treated as writes."""
     writes = {t.strip() for t in (write_tools or []) if t and t.strip()}
     reads = {t.strip() for t in (read_tools or []) if t and t.strip()}
@@ -58,9 +75,7 @@ def classify_tool(
     if name in reads:
         return "read"
     lowered = name.lower()
-    if lowered.startswith(WRITE_PREFIXES) or any(lowered.startswith(p) for p in WRITE_PREFIXES):
-        return "write"
-    if any(token in lowered for token in ("create_", "delete_", "update_", "send_", "refund_", "drop_")):
+    if lowered.startswith(WRITE_PREFIXES) or any(token in lowered for token in _WRITE_TOKENS):
         return "write"
     if lowered.startswith(READ_PREFIXES):
         return "read"
@@ -68,39 +83,64 @@ def classify_tool(
     return "write"
 
 
-def _read_message(stream: BinaryIO) -> tuple[dict[str, Any] | None, str]:
+class FramingError(ValueError):
+    """A message could not be decoded."""
+
+    def __init__(self, message: str, framing: str, *, fatal: bool = False) -> None:
+        super().__init__(message)
+        self.framing = framing
+        self.fatal = fatal
+
+
+def _decode(raw: bytes, framing: str) -> Any:
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise FramingError(f"invalid JSON: {exc}", framing) from exc
+
+
+def _read_message(stream: IO[bytes]) -> tuple[Any, str]:
     """Read one JSON-RPC message. Supports newline-delimited JSON and Content-Length framing.
 
     Returns (message, framing) where framing is 'ndjson' or 'headers'.
     EOF returns (None, '').
     """
     while True:
-        line = stream.readline()
+        line = stream.readline(MAX_MESSAGE_BYTES + 1)
         if not line:
             return None, ""
-        if line in (b"\n", b"\r\n"):
+        if len(line) > MAX_MESSAGE_BYTES:
+            raise FramingError("message exceeds size limit", "ndjson", fatal=True)
+        stripped = line.strip()
+        if not stripped:
             continue
-        stripped = line.lstrip()
-        if stripped.startswith(b"{") or stripped.startswith(b"["):
-            return json.loads(line.decode("utf-8")), "ndjson"
-        # Header framing
+        if not stripped.lower().startswith(_HEADER_PREFIXES):
+            return _decode(stripped, "ndjson"), "ndjson"
+
         headers: dict[str, str] = {}
-        current = line
-        while current not in (b"\n", b"\r\n", b""):
-            if b":" in current:
-                key, value = current.decode("utf-8").split(":", 1)
-                headers[key.strip().lower()] = value.strip()
-            current = stream.readline()
-            if not current:
-                break
-        length = int(headers.get("content-length", "0"))
-        body = stream.read(length) if length else b""
-        if not body:
-            return None, ""
-        return json.loads(body.decode("utf-8")), "headers"
+        current = stripped
+        while current:
+            key, sep, value = current.decode("ascii", errors="replace").partition(":")
+            if not sep:
+                raise FramingError("malformed header", "headers", fatal=True)
+            headers[key.strip().lower()] = value.strip()
+            nxt = stream.readline(MAX_MESSAGE_BYTES + 1)
+            if not nxt:
+                raise FramingError("unexpected EOF in headers", "headers", fatal=True)
+            current = nxt.strip()
+        try:
+            length = int(headers.get("content-length", ""))
+        except ValueError as exc:
+            raise FramingError("invalid Content-Length", "headers", fatal=True) from exc
+        if length <= 0 or length > MAX_MESSAGE_BYTES:
+            raise FramingError("Content-Length out of range", "headers", fatal=True)
+        body = stream.read(length)
+        if len(body) < length:
+            raise FramingError("unexpected EOF in body", "headers", fatal=True)
+        return _decode(body, "headers"), "headers"
 
 
-def _write_message(stream: BinaryIO, message: dict[str, Any], framing: str, lock: threading.Lock) -> None:
+def _write_message(stream: IO[bytes], message: Any, framing: str, lock: threading.Lock) -> None:
     raw = json.dumps(message, separators=(",", ":")).encode("utf-8")
     with lock:
         if framing == "headers":
@@ -129,11 +169,17 @@ def _shadow_response(req_id: Any, tool: str, arguments: Any, reason: str) -> dic
     }
 
 
-def _error_response(req_id: Any, message: str, code: int = -32001) -> dict[str, Any]:
+def _error_response(req_id: Any, message: str, code: int = BLOCKED_ERROR) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
 
+def _valid_id(req_id: Any) -> bool:
+    return req_id is None or (isinstance(req_id, (str, int)) and not isinstance(req_id, bool))
+
+
 class MCPShadowProxy:
+    """Interpose Shadowbrake controls between an MCP client and a stdio MCP server."""
+
     def __init__(
         self,
         command: list[str],
@@ -141,27 +187,30 @@ class MCPShadowProxy:
         mode: str = "shadow",
         write_tools: Iterable[str] | None = None,
         read_tools: Iterable[str] | None = None,
-        audit_path: str = ".shadowbrake/audit.jsonl",
+        audit_path: str | os.PathLike[str] = ".shadowbrake/audit.jsonl",
         kill_switch: KillSwitch | None = None,
         policy: PolicyEngine | None = None,
         block_reads_on_kill: bool = False,
         run_id: str = "mcp",
-    ):
+    ) -> None:
         if not command:
-            raise ValueError("MCP server command is required")
+            raise ConfigurationError("MCP server command is required")
         if mode not in {"shadow", "enforce", "live"}:
-            raise ValueError("mode must be shadow, enforce, or live")
-        self.command = command
+            raise ConfigurationError("mode must be shadow, enforce, or live")
+        self.command = list(command)
         self.mode = mode
         self.write_tools = list(write_tools or [])
         self.read_tools = list(read_tools or [])
         self.audit = AuditLog(audit_path)
-        self.kill_switch = kill_switch or KillSwitch()
-        self.policy = policy or PolicyEngine()
+        self.kill_switch = kill_switch or KillSwitch(Path(audit_path).parent / "killswitch")
+        self.policy = policy if policy is not None else PolicyEngine()
         self.block_reads_on_kill = block_reads_on_kill
         self.run_id = run_id
         self._client_framing = "ndjson"
+        self._server_framing = "ndjson"
+        self._server_framing_seen = False
         self._out_lock = threading.Lock()
+        self._child_lock = threading.Lock()
         self._pending: dict[Any, dict[str, Any]] = {}
         self._pending_lock = threading.Lock()
 
@@ -169,160 +218,213 @@ class MCPShadowProxy:
         event.setdefault("run_id", self.run_id)
         event.setdefault("event", "mcp_tool_call")
         event.setdefault("harness_mode", self.mode)
+        event.setdefault("cost_usd", 0.0)
         self.audit.append(event)
 
-    def _handle_client_message(self, msg: dict[str, Any], child_stdin: BinaryIO, client_out: BinaryIO) -> None:
-        method = msg.get("method")
-        if method != "tools/call":
-            _write_message(child_stdin, msg, self._server_framing, self._child_lock)
+    def _reply(self, client_out: IO[bytes], message: dict[str, Any]) -> None:
+        _write_message(client_out, message, self._client_framing, self._out_lock)
+
+    def _forward(self, child_stdin: IO[bytes], msg: dict[str, Any]) -> None:
+        _write_message(child_stdin, msg, self._server_framing, self._child_lock)
+
+    def _handle_client_message(
+        self, msg: Any, child_stdin: IO[bytes], client_out: IO[bytes]
+    ) -> None:
+        if not isinstance(msg, dict):
+            self._reply(client_out, _error_response(None, "Invalid Request", INVALID_REQUEST))
+            return
+        if msg.get("method") != "tools/call":
+            self._forward(child_stdin, msg)
             return
 
-        params = msg.get("params") or {}
-        tool = str(params.get("name") or "")
-        arguments = params.get("arguments") or {}
-        kind = classify_tool(tool, write_tools=self.write_tools, read_tools=self.read_tools)
+        is_notification = "id" not in msg
         req_id = msg.get("id")
+        if not _valid_id(req_id):
+            self._reply(client_out, _error_response(None, "Invalid Request id", INVALID_REQUEST))
+            return
 
-        kill_active = self.kill_switch.is_active()
-        if kill_active and (kind == "write" or self.block_reads_on_kill):
-            info = self.kill_switch.status()
-            self._log(
-                tool=tool,
-                tool_mode=kind,
-                arguments=arguments,
-                outcome="kill_blocked",
-                cost_usd=0.0,
-                error=info.get("reason"),
-            )
-            _write_message(
-                client_out,
-                _error_response(req_id, f"Kill switch is active: {info.get('reason') or 'kill switch active'}"),
-                self._client_framing,
-                self._out_lock,
-            )
+        def respond(response: dict[str, Any]) -> None:
+            if not is_notification:
+                self._reply(client_out, response)
+
+        params = msg.get("params")
+        tool = params.get("name") if isinstance(params, dict) else None
+        arguments = params.get("arguments") if isinstance(params, dict) else None
+        if arguments is None:
+            arguments = {}
+        if not isinstance(tool, str) or not tool or not isinstance(arguments, dict):
+            respond(_error_response(req_id, "Invalid tools/call params", INVALID_PARAMS))
+            return
+
+        kind = classify_tool(tool, write_tools=self.write_tools, read_tools=self.read_tools)
+        base: dict[str, Any] = {"tool": tool, "tool_mode": kind, "arguments": arguments}
+
+        if self._kill_blocked(kind, base, req_id, respond):
             return
 
         decision = self.policy.evaluate(
             tool=tool,
             tool_mode=kind,
             args=(),
-            kwargs=arguments if isinstance(arguments, dict) else {"arguments": arguments},
+            kwargs=arguments,
             cost_usd=0.0,
             harness_mode=self.mode,
             run_id=self.run_id,
         )
+        base["policy"] = decision.to_dict()
         if not decision.allowed:
-            self._log(
-                tool=tool,
-                tool_mode=kind,
-                arguments=arguments,
-                outcome="policy_blocked",
-                policy=decision.to_dict(),
-                cost_usd=0.0,
-            )
-            _write_message(
-                client_out,
-                _error_response(req_id, "Policy blocked " + tool + ": " + "; ".join(decision.reasons)),
-                self._client_framing,
-                self._out_lock,
-            )
+            if "pii" in decision.rules:
+                base["arguments"] = _redact(json_safe(arguments))
+                base["policy"] = _redact(base["policy"])
+            self._log(**base, outcome="policy_blocked")
+            reasons = "; ".join(base["policy"]["reasons"])
+            respond(_error_response(req_id, f"Policy blocked {tool}: {reasons}"))
+            return
+
+        if self._kill_blocked(kind, base, req_id, respond):
             return
 
         if kind == "write" and self.mode == "shadow":
             self._log(
-                tool=tool,
-                tool_mode=kind,
-                arguments=arguments,
+                **base,
                 outcome="shadow_intercepted",
-                policy=decision.to_dict(),
-                cost_usd=0.0,
                 diff_preview={"action": tool, "arguments": arguments, "applied": False},
             )
-            _write_message(
-                client_out,
-                _shadow_response(req_id, tool, arguments, "write intercepted in shadow mode"),
-                self._client_framing,
-                self._out_lock,
-            )
+            respond(_shadow_response(req_id, tool, arguments, "write intercepted in shadow mode"))
+            return
+
+        if is_notification:
+            # tools/call is a request; a notification form cannot be audited on completion.
+            self._log(**base, outcome="policy_blocked", error="tools/call notification rejected")
             return
 
         with self._pending_lock:
-            self._pending[req_id] = {"tool": tool, "tool_mode": kind, "arguments": arguments, "policy": decision.to_dict()}
-        _write_message(child_stdin, msg, self._server_framing, self._child_lock)
+            duplicate = req_id in self._pending
+            if not duplicate:
+                self._pending[req_id] = base
+        if duplicate:
+            respond(_error_response(req_id, "Duplicate request id", INVALID_REQUEST))
+            return
+        self._forward(child_stdin, msg)
 
-    def run(self, stdin: BinaryIO | None = None, stdout: BinaryIO | None = None) -> int:
-        stdin = stdin or sys.stdin.buffer
-        stdout = stdout or sys.stdout.buffer
-        child = subprocess.Popen(
-            self.command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=sys.stderr,
-        )
-        assert child.stdin is not None and child.stdout is not None
-        self._server_framing = "ndjson"
-        self._child_lock = threading.Lock()
+    def _kill_blocked(self, kind: str, base: dict[str, Any], req_id: Any, respond: Any) -> bool:
+        if kind != "write" and not self.block_reads_on_kill:
+            return False
+        info = self.kill_switch.status()
+        if not info["active"]:
+            return False
+        self._log(**base, outcome="kill_blocked", error=info.get("reason"))
+        reason = info.get("reason") or "kill switch active"
+        respond(_error_response(req_id, f"Kill switch is active: {reason}"))
+        return True
 
-        def pump_server() -> None:
-            assert child.stdout is not None
-            while True:
-                try:
-                    msg, framing = _read_message(child.stdout)
-                except json.JSONDecodeError:
-                    break
-                if msg is None:
-                    break
-                if framing:
-                    self._server_framing = framing
-                req_id = msg.get("id") if isinstance(msg, dict) else None
-                meta = None
-                if req_id is not None:
-                    with self._pending_lock:
-                        meta = self._pending.pop(req_id, None)
-                if meta is not None:
-                    self._log(
-                        tool=meta["tool"],
-                        tool_mode=meta["tool_mode"],
-                        arguments=meta["arguments"],
-                        outcome="executed",
-                        policy=meta["policy"],
-                        cost_usd=0.0,
-                    )
-                _write_message(stdout, msg, self._client_framing, self._out_lock)
+    def _handle_server_message(self, msg: Any, client_out: IO[bytes]) -> None:
+        if isinstance(msg, dict) and "method" not in msg and "id" in msg:
+            req_id = msg["id"]
+            meta = None
+            if _valid_id(req_id):
+                with self._pending_lock:
+                    meta = self._pending.pop(req_id, None)
+            if meta is not None:
+                result = msg.get("result")
+                failed = "error" in msg or (
+                    isinstance(result, dict) and result.get("isError") is True
+                )
+                self._log(**meta, outcome="error" if failed else "executed")
+        _write_message(client_out, msg, self._client_framing, self._out_lock)
 
-        thread = threading.Thread(target=pump_server, daemon=True)
-        thread.start()
-
+    def _pump_server(self, child_stdout: IO[bytes], client_out: IO[bytes]) -> None:
         try:
             while True:
                 try:
-                    msg, framing = _read_message(stdin)
-                except json.JSONDecodeError:
+                    msg, framing = _read_message(child_stdout)
+                except FramingError as exc:
+                    print(f"shadowbrake: dropping server output: {exc}", file=sys.stderr)
+                    if exc.fatal:
+                        return
+                    continue
+                if not framing:
+                    return
+                self._server_framing = framing
+                self._server_framing_seen = True
+                self._handle_server_message(msg, client_out)
+        except (OSError, ValueError):
+            return
+        except AuditLogError as exc:
+            print(f"shadowbrake: audit log failure: {exc}", file=sys.stderr)
+
+    def run(self, stdin: IO[bytes] | None = None, stdout: IO[bytes] | None = None) -> int:
+        """Run the proxy until the client closes its input."""
+        client_in = stdin if stdin is not None else sys.stdin.buffer
+        client_out = stdout if stdout is not None else sys.stdout.buffer
+        child = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        child_stdin = child.stdin
+        child_stdout = child.stdout
+        if child_stdin is None or child_stdout is None:  # pragma: no cover
+            child.kill()
+            raise RuntimeError("failed to open MCP server pipes")
+
+        thread = threading.Thread(
+            target=self._pump_server, args=(child_stdout, client_out), daemon=True
+        )
+        thread.start()
+        try:
+            while True:
+                try:
+                    msg, framing = _read_message(client_in)
+                except FramingError as exc:
+                    self._client_framing = exc.framing
+                    self._reply(
+                        client_out, _error_response(None, f"Parse error: {exc}", PARSE_ERROR)
+                    )
+                    if exc.fatal:
+                        break
+                    continue
+                if not framing:
                     break
-                if msg is None:
+                self._client_framing = framing
+                if not self._server_framing_seen:
+                    self._server_framing = framing
+                try:
+                    self._handle_client_message(msg, child_stdin, client_out)
+                except AuditLogError as exc:
+                    req_id = msg.get("id") if isinstance(msg, dict) else None
+                    self._reply(
+                        client_out,
+                        _error_response(
+                            req_id if _valid_id(req_id) else None,
+                            f"Audit log failure: {exc}",
+                            INTERNAL_ERROR,
+                        ),
+                    )
                     break
-                if framing:
-                    self._client_framing = framing
-                    if self._server_framing == "ndjson":
-                        self._server_framing = framing
-                if isinstance(msg, list):
-                    for item in msg:
-                        self._handle_client_message(item, child.stdin, stdout)
-                else:
-                    self._handle_client_message(msg, child.stdin, stdout)
+        except BrokenPipeError:
+            pass
         finally:
-            try:
-                child.stdin.close()
-            except OSError:
-                pass
+            with contextlib.suppress(OSError):
+                child_stdin.close()
             try:
                 child.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 child.terminate()
-                child.wait(timeout=5)
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:  # pragma: no cover
+                    child.kill()
+                    child.wait()
             thread.join(timeout=2)
+            if not thread.is_alive():
+                with contextlib.suppress(OSError):
+                    child_stdout.close()
+            with self._pending_lock:
+                leftover = list(self._pending.values())
+                self._pending.clear()
+            for meta in leftover:
+                with contextlib.suppress(AuditLogError, OSError):
+                    self._log(**meta, outcome="error", error="server exited before responding")
         return child.returncode or 0
 
 
 def run_mcp_proxy(command: list[str], **kwargs: Any) -> int:
+    """Convenience wrapper around MCPShadowProxy.run()."""
     return MCPShadowProxy(command, **kwargs).run()

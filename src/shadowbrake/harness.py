@@ -4,21 +4,42 @@ from __future__ import annotations
 
 import functools
 import inspect
+import sys
 import uuid
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Any, Literal, ParamSpec, Protocol, TypeVar, cast
 
 from .audit import AuditLog, json_safe
-from .errors import KillSwitchActiveError, PolicyViolationError
+from .errors import ConfigurationError, KillSwitchActiveError, PolicyViolationError
 from .killswitch import KillSwitch
-from .policy import PolicyDecision, PolicyEngine
+from .policy import (
+    PolicyDecision,
+    PolicyEngine,
+    _bound_arguments,
+    _check_limit,
+    _redact,
+    _reject_awaitable,
+)
+
+__all__ = ["Harness", "HarnessMode", "ShadowResult", "ToolKind"]
 
 ToolKind = Literal["read", "write"]
 HarnessMode = Literal["shadow", "enforce", "live"]
 
-_VALID_MODES = {"shadow", "enforce", "live"}
-_VALID_KINDS = {"read", "write"}
+P = ParamSpec("P")
+R = TypeVar("R")
+
+_VALID_MODES = frozenset({"shadow", "enforce", "live"})
+_VALID_KINDS = frozenset({"read", "write"})
+_THIS_FILE = __file__
+
+
+class ToolDecorator(Protocol):
+    """Decorator that preserves the wrapped tool's signature."""
+
+    def __call__(self, fn: Callable[P, R], /) -> Callable[P, R]: ...
 
 
 @dataclass
@@ -40,35 +61,51 @@ class ShadowResult:
         return asdict(self)
 
 
-def _caller_metadata(depth_skip: int = 0) -> dict[str, Any]:
-    frame = inspect.currentframe()
+@dataclass(frozen=True)
+class _ToolSpec:
+    name: str
+    kind: ToolKind
+    cost_usd: float
+    dry_run_return: Any
+
+
+@dataclass
+class _Call:
+    spec: _ToolSpec
+    mode: str
+    run_id: str
+    named: dict[str, Any]
+    caller: dict[str, Any]
+    decision: PolicyDecision | None = None
+
+
+def _caller_metadata() -> dict[str, Any]:
+    frame = sys._getframe(1)
     try:
-        # Walk out of harness internals to the first frame outside this module.
-        cur = frame
-        while cur is not None:
-            filename = cur.f_code.co_filename
-            if not filename.endswith("shadowbrake/harness.py") and not filename.endswith("shadowbrake\\harness.py"):
-                return {
-                    "file": filename,
-                    "line": cur.f_lineno,
-                    "function": cur.f_code.co_name,
-                }
+        cur: Any = frame
+        while cur is not None and cur.f_code.co_filename == _THIS_FILE:
             cur = cur.f_back
-        return {"file": None, "line": None, "function": None}
+        if cur is None:  # pragma: no cover
+            return {"file": None, "line": None, "function": None}
+        return {
+            "file": cur.f_code.co_filename,
+            "line": cur.f_lineno,
+            "function": cur.f_code.co_name,
+        }
     finally:
         del frame
 
 
-def _named_args(fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
-    try:
-        bound = inspect.signature(fn).bind_partial(*args, **kwargs)
-        bound.apply_defaults()
-        data = dict(bound.arguments)
-        data.pop("self", None)
-        data.pop("cls", None)
-        return json_safe(data)
-    except (TypeError, ValueError):
-        return json_safe({"args": list(args), "kwargs": kwargs})
+def _named_args(
+    fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    named: dict[str, Any] = json_safe(_bound_arguments(fn, args, kwargs))
+    return named
+
+
+def _validate_mode(mode: str) -> None:
+    if mode not in _VALID_MODES:
+        raise ConfigurationError(f"mode must be one of {sorted(_VALID_MODES)}, got {mode!r}")
 
 
 class Harness:
@@ -91,34 +128,36 @@ class Harness:
         block_reads_on_kill: bool = False,
         run_id: str | None = None,
         kill_switch: KillSwitch | None = None,
-    ):
-        if mode not in _VALID_MODES:
-            raise ValueError(f"mode must be one of {sorted(_VALID_MODES)}, got {mode!r}")
-        self.mode: str = mode
-        self.policy = policy or PolicyEngine()
+    ) -> None:
+        _validate_mode(mode)
+        self.mode: HarnessMode = mode
+        self.policy = policy if policy is not None else PolicyEngine()
         self.audit = AuditLog(audit_path)
         self.audit_path = Path(audit_path)
         if kill_switch is not None:
             self.kill_switch = kill_switch
         else:
-            path = kill_switch_path
-            if path is None:
-                path = Path(audit_path).parent / "killswitch"
+            path = (
+                kill_switch_path
+                if kill_switch_path is not None
+                else self.audit_path.parent / "killswitch"
+            )
             self.kill_switch = KillSwitch(path)
         self.block_reads_on_kill = block_reads_on_kill
         self.run_id = run_id or uuid.uuid4().hex[:12]
 
     def new_run(self, run_id: str | None = None) -> str:
+        """Start a new run and reset per-run policy counters."""
         self.run_id = run_id or uuid.uuid4().hex[:12]
         self.policy.reset_run()
         return self.run_id
 
     def set_mode(self, mode: HarnessMode) -> None:
-        if mode not in _VALID_MODES:
-            raise ValueError(f"mode must be one of {sorted(_VALID_MODES)}, got {mode!r}")
+        _validate_mode(mode)
         self.mode = mode
 
     def kill(self, reason: str = "manual", *, persist: bool = True) -> None:
+        """Trip the kill switch and record the event."""
         self.kill_switch.trip(reason, persist=persist)
         self.audit.append(
             {
@@ -131,6 +170,7 @@ class Harness:
         )
 
     def resume(self) -> None:
+        """Clear the kill switch and record the event."""
         self.kill_switch.resume()
         self.audit.append(
             {
@@ -148,37 +188,45 @@ class Harness:
         cost_usd: float = 0.0,
         dry_run_return: Any = None,
         name: str | None = None,
-    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    ) -> ToolDecorator:
+        """Decorate a sync or async function as a guarded tool.
+
+        The wrapper keeps the original signature. In shadow mode a write tool
+        returns a ShadowResult (or dry_run_return) instead of running.
+        """
         if mode not in _VALID_KINDS:
-            raise ValueError(f"tool mode must be 'read' or 'write', got {mode!r}")
+            raise ConfigurationError(f"tool mode must be 'read' or 'write', got {mode!r}")
+        _check_limit("cost_usd", cost_usd)
+        cost = float(cost_usd or 0.0)
 
-        def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
-            tool_name = name or fn.__name__
-
+        def decorator(fn: Callable[P, R], /) -> Callable[P, R]:
+            if not callable(fn):
+                raise ConfigurationError("tool() can only decorate callables")
+            spec = _ToolSpec(
+                name=name or getattr(fn, "__name__", type(fn).__name__),
+                kind=mode,
+                cost_usd=cost,
+                dry_run_return=dry_run_return,
+            )
+            wrapper: Callable[..., Any]
             if inspect.iscoroutinefunction(fn):
 
                 @functools.wraps(fn)
                 async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-                    return await self._invoke_async(fn, tool_name, mode, cost_usd, dry_run_return, args, kwargs)
+                    return await self._invoke_async(fn, spec, args, kwargs)
 
-                async_wrapper._shadowbrake = {"tool": tool_name, "mode": mode}  # type: ignore[attr-defined]
-                return async_wrapper
+                wrapper = async_wrapper
+            else:
 
-            @functools.wraps(fn)
-            def wrapper(*args: Any, **kwargs: Any) -> Any:
-                return self._invoke_sync(fn, tool_name, mode, cost_usd, dry_run_return, args, kwargs)
+                @functools.wraps(fn)
+                def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
+                    return self._invoke_sync(fn, spec, args, kwargs)
 
-            wrapper._shadowbrake = {"tool": tool_name, "mode": mode}  # type: ignore[attr-defined]
-            return wrapper
+                wrapper = sync_wrapper
+            wrapper.__dict__["_shadowbrake"] = {"tool": spec.name, "mode": spec.kind}
+            return cast(Callable[P, R], wrapper)
 
         return decorator
-
-    def _kill_blocks(self, tool_kind: str) -> bool:
-        if not self.kill_switch.is_active():
-            return False
-        if tool_kind == "write":
-            return True
-        return self.block_reads_on_kill
 
     def _diff_preview(self, tool_name: str, named: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -188,208 +236,143 @@ class Harness:
             "applied": False,
         }
 
-    def _shadow_return(self, fn: Callable[..., Any], dry_run_return: Any, args: tuple[Any, ...], kwargs: dict[str, Any], result: ShadowResult) -> Any:
-        if dry_run_return is None:
-            return result
-        if callable(dry_run_return):
-            value = dry_run_return(*args, **kwargs)
-            if inspect.isawaitable(value):
-                return value  # caller awaits if needed
-            return value
-        return dry_run_return
-
     def _log(
         self,
-        *,
-        tool_name: str,
-        tool_kind: str,
-        named: dict[str, Any],
-        caller: dict[str, Any],
-        decision: PolicyDecision | None,
+        call: _Call,
         outcome: str,
-        cost_usd: float,
+        *,
         diff_preview: dict[str, Any] | None = None,
         error: str | None = None,
     ) -> dict[str, Any]:
         return self.audit.append(
             {
-                "run_id": self.run_id,
+                "run_id": call.run_id,
                 "event": "tool_call",
-                "tool": tool_name,
-                "tool_mode": tool_kind,
-                "harness_mode": self.mode,
-                "arguments": named,
-                "caller": caller,
-                "policy": decision.to_dict() if decision else None,
+                "tool": call.spec.name,
+                "tool_mode": call.spec.kind,
+                "harness_mode": call.mode,
+                "arguments": call.named,
+                "caller": call.caller,
+                "policy": call.decision.to_dict() if call.decision else None,
                 "outcome": outcome,
-                "cost_usd": float(cost_usd or 0.0),
+                "cost_usd": call.spec.cost_usd,
                 "diff_preview": diff_preview,
                 "error": error,
             }
         )
 
+    def _enforce_kill(self, call: _Call) -> None:
+        if call.spec.kind != "write" and not self.block_reads_on_kill:
+            return
+        info = self.kill_switch.status()
+        if not info["active"]:
+            return
+        reason = info.get("reason") or "kill switch active"
+        self._log(call, "kill_blocked", error=info.get("reason"))
+        raise KillSwitchActiveError(
+            f"Kill switch is active ({info.get('source')}): {reason}",
+            reason=info.get("reason"),
+            source=info.get("source"),
+        )
+
     def _prepare(
-        self,
-        fn: Callable[..., Any],
-        tool_name: str,
-        tool_kind: str,
-        cost_usd: float,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> tuple[dict[str, Any], dict[str, Any], PolicyDecision | None, str | None]:
-        """Return named args, caller, decision, and a block outcome if blocked.
-
-        block outcome is 'kill_blocked', 'policy_blocked', or None.
-        """
-        named = _named_args(fn, args, kwargs)
-        caller = _caller_metadata()
-
-        if self._kill_blocks(tool_kind):
-            info = self.kill_switch.status()
-            self._log(
-                tool_name=tool_name,
-                tool_kind=tool_kind,
-                named=named,
-                caller=caller,
-                decision=None,
-                outcome="kill_blocked",
-                cost_usd=cost_usd,
-                error=info.get("reason"),
-            )
-            raise KillSwitchActiveError(
-                f"Kill switch is active ({info.get('source')}): {info.get('reason') or 'kill switch active'}",
-                reason=info.get("reason"),
-                source=info.get("source"),
-            )
-
+        self, fn: Callable[..., Any], spec: _ToolSpec, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> _Call:
+        mode = self.mode
+        _validate_mode(mode)
+        call = _Call(
+            spec=spec,
+            mode=mode,
+            run_id=self.run_id,
+            named=_named_args(fn, args, kwargs),
+            caller=_caller_metadata(),
+        )
+        self._enforce_kill(call)
         decision = self.policy.evaluate(
-            tool=tool_name,
-            tool_mode=tool_kind,
+            tool=spec.name,
+            tool_mode=spec.kind,
             args=args,
             kwargs=kwargs,
-            cost_usd=cost_usd,
+            cost_usd=spec.cost_usd,
             fn=fn,
-            harness_mode=self.mode,
-            run_id=self.run_id,
+            harness_mode=mode,
+            run_id=call.run_id,
         )
+        call.decision = decision
+        if decision.allowed:
+            # The kill switch may have tripped while a validator or approval hook ran.
+            self._enforce_kill(call)
+            shadowed = spec.kind == "write" and mode == "shadow"
+            decision = self.policy._reserve(
+                decision, spec.cost_usd, counts_toward_daily=not shadowed
+            )
+            call.decision = decision
         if not decision.allowed:
+            if "pii" in decision.rules:
+                call.named = _redact(call.named)
+                call.decision = PolicyDecision(
+                    allowed=False, reasons=_redact(decision.reasons), rules=decision.rules
+                )
             self._log(
-                tool_name=tool_name,
-                tool_kind=tool_kind,
-                named=named,
-                caller=caller,
-                decision=decision,
-                outcome="policy_blocked",
-                cost_usd=cost_usd,
-                diff_preview=self._diff_preview(tool_name, named) if tool_kind == "write" else None,
+                call,
+                "policy_blocked",
+                diff_preview=self._diff_preview(spec.name, call.named)
+                if spec.kind == "write"
+                else None,
             )
+            reasons = call.decision.reasons if call.decision else decision.reasons
             raise PolicyViolationError(
-                f"Policy blocked {tool_name}: " + "; ".join(decision.reasons),
-                tool=tool_name,
-                reasons=decision.reasons,
+                f"Policy blocked {spec.name}: " + "; ".join(reasons),
+                tool=spec.name,
+                reasons=reasons,
             )
-        return named, caller, decision, None
+        return call
+
+    def _shadow(self, call: _Call, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        spec = call.spec
+        preview = self._diff_preview(spec.name, call.named)
+        self._log(call, "shadow_intercepted", diff_preview=preview)
+        if spec.dry_run_return is None:
+            return ShadowResult(
+                tool=spec.name,
+                arguments=call.named,
+                diff_preview=preview,
+                cost_usd=spec.cost_usd,
+                run_id=call.run_id,
+            )
+        if callable(spec.dry_run_return):
+            return spec.dry_run_return(*args, **kwargs)
+        return spec.dry_run_return
 
     def _invoke_sync(
-        self,
-        fn: Callable[..., Any],
-        tool_name: str,
-        tool_kind: str,
-        cost_usd: float,
-        dry_run_return: Any,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
+        self, fn: Callable[..., Any], spec: _ToolSpec, args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> Any:
-        named, caller, decision, _ = self._prepare(fn, tool_name, tool_kind, cost_usd, args, kwargs)
-
-        if tool_kind == "write" and self.mode == "shadow":
-            preview = self._diff_preview(tool_name, named)
-            self._log(
-                tool_name=tool_name,
-                tool_kind=tool_kind,
-                named=named,
-                caller=caller,
-                decision=decision,
-                outcome="shadow_intercepted",
-                cost_usd=cost_usd,
-                diff_preview=preview,
-            )
-            self.policy.record_spend(cost_usd, counts_toward_daily=False)
-            shadow = ShadowResult(
-                tool=tool_name,
-                arguments=named,
-                diff_preview=preview,
-                cost_usd=float(cost_usd or 0.0),
-                run_id=self.run_id,
-            )
-            value = self._shadow_return(fn, dry_run_return, args, kwargs, shadow)
-            if inspect.isawaitable(value):
-                raise TypeError("dry_run_return returned an awaitable from a sync tool")
+        call = self._prepare(fn, spec, args, kwargs)
+        if spec.kind == "write" and call.mode == "shadow":
+            value = self._shadow(call, args, kwargs)
+            _reject_awaitable(value, "dry_run_return returned an awaitable from a sync tool")
             return value
-
-        result = fn(*args, **kwargs)
-        self.policy.record_spend(cost_usd, counts_toward_daily=True)
-        self._log(
-            tool_name=tool_name,
-            tool_kind=tool_kind,
-            named=named,
-            caller=caller,
-            decision=decision,
-            outcome="executed",
-            cost_usd=cost_usd,
-        )
+        try:
+            result = fn(*args, **kwargs)
+        except Exception as exc:
+            self._log(call, "error", error=type(exc).__name__)
+            raise
+        self._log(call, "executed")
         return result
 
     async def _invoke_async(
-        self,
-        fn: Callable[..., Any],
-        tool_name: str,
-        tool_kind: str,
-        cost_usd: float,
-        dry_run_return: Any,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
+        self, fn: Callable[..., Any], spec: _ToolSpec, args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> Any:
-        named, caller, decision, _ = self._prepare(fn, tool_name, tool_kind, cost_usd, args, kwargs)
-
-        if tool_kind == "write" and self.mode == "shadow":
-            preview = self._diff_preview(tool_name, named)
-            self._log(
-                tool_name=tool_name,
-                tool_kind=tool_kind,
-                named=named,
-                caller=caller,
-                decision=decision,
-                outcome="shadow_intercepted",
-                cost_usd=cost_usd,
-                diff_preview=preview,
-            )
-            self.policy.record_spend(cost_usd, counts_toward_daily=False)
-            shadow = ShadowResult(
-                tool=tool_name,
-                arguments=named,
-                diff_preview=preview,
-                cost_usd=float(cost_usd or 0.0),
-                run_id=self.run_id,
-            )
-            if dry_run_return is None:
-                return shadow
-            if callable(dry_run_return):
-                value = dry_run_return(*args, **kwargs)
-                if inspect.isawaitable(value):
-                    value = await value
-                return value
-            return dry_run_return
-
-        result = await fn(*args, **kwargs)
-        self.policy.record_spend(cost_usd, counts_toward_daily=True)
-        self._log(
-            tool_name=tool_name,
-            tool_kind=tool_kind,
-            named=named,
-            caller=caller,
-            decision=decision,
-            outcome="executed",
-            cost_usd=cost_usd,
-        )
+        call = self._prepare(fn, spec, args, kwargs)
+        if spec.kind == "write" and call.mode == "shadow":
+            value = self._shadow(call, args, kwargs)
+            if inspect.isawaitable(value):
+                value = await value
+            return value
+        try:
+            result = await fn(*args, **kwargs)
+        except Exception as exc:
+            self._log(call, "error", error=type(exc).__name__)
+            raise
+        self._log(call, "executed")
         return result
