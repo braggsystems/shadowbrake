@@ -1,25 +1,20 @@
-"""Global kill switch backed by a state file, an environment variable, and process memory."""
+"""Global kill switch backed by a storage backend, an environment variable, and process memory."""
 
 from __future__ import annotations
 
-import json
 import os
-import stat
 import threading
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ._io import atomic_write_text
-from .errors import KillSwitchActiveError
+from .backends import FileKillSwitchBackend, KillSwitchBackend
+from .errors import ConfigurationError, KillSwitchActiveError
 
 __all__ = ["DEFAULT_KILL_PATH", "ENV_VAR", "KillSwitch"]
 
 DEFAULT_KILL_PATH = ".shadowbrake/killswitch"
 ENV_VAR = "SHADOWBRAKE_KILL"
 _FALSY = frozenset({"", "0", "false", "no", "off", "n", "f"})
-_MAX_STATE_BYTES = 64 * 1024
-_PRESENT = "kill switch file present"
 
 
 def _truthy(value: str | None) -> bool:
@@ -34,93 +29,92 @@ class KillSwitch:
 
     Active when any of these is true:
 
-    - the state file exists
+    - the storage backend is active (by default, the state file exists)
     - SHADOWBRAKE_KILL is set to anything other than an "off" value
       (empty, 0, false, no, off)
     - trip(persist=False) was called on this instance
+
+    Pass backend= to store the switch in a shared store such as Redis or
+    Postgres instead of a local file.
     """
 
-    def __init__(self, path: str | os.PathLike[str] | None = None, env_var: str = ENV_VAR) -> None:
-        self.path = Path(path) if path is not None else Path(DEFAULT_KILL_PATH)
+    def __init__(
+        self,
+        path: str | os.PathLike[str] | None = None,
+        env_var: str = ENV_VAR,
+        *,
+        backend: KillSwitchBackend | None = None,
+    ) -> None:
+        if backend is not None and path is not None:
+            raise ConfigurationError("pass only one of path and backend to KillSwitch")
+        if backend is not None and not isinstance(backend, KillSwitchBackend):
+            raise ConfigurationError("backend must implement KillSwitchBackend")
+        self.backend: KillSwitchBackend = (
+            backend
+            if backend is not None
+            else FileKillSwitchBackend(path if path is not None else DEFAULT_KILL_PATH)
+        )
+        self._file = self.backend if isinstance(self.backend, FileKillSwitchBackend) else None
+        self.path: Path | None = self._file.path if self._file is not None else None
         self.env_var = env_var
         self._lock = threading.RLock()
         self._programmatic = False
         self._programmatic_reason: str | None = None
+        self._backend_reason: str | None = None
 
     def trip(self, reason: str = "manual", *, persist: bool = True) -> None:
         """Activate the kill switch.
 
-        A persisted trip lives in the state file, so "shadowbrake resume" from
-        another process can clear it. persist=False trips only this instance.
+        A persisted trip lives in the backend, so another process sharing that
+        backend can clear it. persist=False trips only this instance.
         If persisting fails, this instance is tripped anyway before the error propagates.
         """
         reason = str(reason)
         with self._lock:
             if persist:
-                payload = {
-                    "active": True,
-                    "reason": reason,
-                    "tripped_at": datetime.now(timezone.utc).isoformat(),
-                }
                 try:
-                    atomic_write_text(
-                        self.path, json.dumps(payload, indent=2, sort_keys=True) + "\n"
-                    )
+                    self.backend.trip(reason)
                 except BaseException:
                     self._programmatic = True
                     self._programmatic_reason = reason
                     raise
+                self._backend_reason = reason
             else:
                 self._programmatic = True
                 self._programmatic_reason = reason
 
     def resume(self) -> None:
-        """Clear the in-process trip and remove the state file."""
+        """Clear the in-process trip and the backend state."""
         with self._lock:
             self._programmatic = False
             self._programmatic_reason = None
-            self.path.unlink(missing_ok=True)
-
-    def _file_active(self) -> bool:
-        try:
-            os.lstat(self.path)
-        except FileNotFoundError:
-            return False
-        except OSError:
-            # Fail closed when the state file cannot be inspected.
-            return True
-        return True
-
-    def _read_state(self) -> tuple[str, str | None]:
-        try:
-            info = os.stat(self.path)
-            if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_STATE_BYTES:
-                return _PRESENT, None
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, RecursionError):
-            return _PRESENT, None
-        if not isinstance(data, dict):
-            return _PRESENT, None
-        reason = data.get("reason")
-        tripped_at = data.get("tripped_at")
-        return (
-            reason if isinstance(reason, str) and reason else _PRESENT,
-            tripped_at if isinstance(tripped_at, str) else None,
-        )
+            self._backend_reason = None
+            self.backend.resume()
 
     def status(self) -> dict[str, Any]:
         """Return a snapshot of every kill-switch source."""
         with self._lock:
             programmatic = self._programmatic
             programmatic_reason = self._programmatic_reason
-        file_active = self._file_active()
+            backend_reason = self._backend_reason
+        failure: str | None = None
+        try:
+            backend_active = bool(self.backend.is_active())
+        except Exception as exc:
+            # Fail closed when the backend cannot be inspected.
+            backend_active = True
+            failure = f"kill switch backend unavailable: {type(exc).__name__}"
         env_active = _truthy(os.environ.get(self.env_var))
         reason: str | None = None
         tripped_at: str | None = None
         sources: list[str] = []
-        if file_active:
-            sources.append("file")
-            reason, tripped_at = self._read_state()
+        if backend_active:
+            if self._file is not None and failure is None:
+                sources.append("file")
+                reason, tripped_at = self._file.read_state()
+            else:
+                sources.append("backend")
+                reason = failure or backend_reason or "kill switch backend active"
         if env_active:
             sources.append("env")
             reason = reason or f"{self.env_var} is set"
@@ -132,9 +126,10 @@ class KillSwitch:
             "source": "+".join(sources) or None,
             "reason": reason,
             "tripped_at": tripped_at,
-            "path": str(self.path),
+            "path": str(self.path) if self.path is not None else None,
             "env_var": self.env_var,
-            "file_active": file_active,
+            "file_active": backend_active and self._file is not None,
+            "backend_active": backend_active,
             "env_active": env_active,
             "programmatic": programmatic,
         }

@@ -226,7 +226,7 @@ def test_kill_during_approval_is_honoured(paths: Paths) -> None:
         holder[0].kill("during approval")
         return True
 
-    h = paths.harness(mode="live", policy=PolicyEngine(on_write_attempt=approve))
+    h = paths.harness(mode="enforce", policy=PolicyEngine(on_write_attempt=approve))
     holder.append(h)
     ran: list[int] = []
     tool = h.tool(mode="write")(lambda: ran.append(1))

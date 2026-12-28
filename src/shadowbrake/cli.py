@@ -264,7 +264,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--mode",
         default=None,
         choices=["shadow", "enforce", "live"],
-        help="harness mode (default: the policy file's mode, else shadow)",
+        help="rollout mode (default: the policy file's mode, else shadow)",
     )
     wrap.add_argument("--policy", default=None, metavar="PATH", help="JSON policy file")
     wrap.add_argument("--audit", default=DEFAULT_AUDIT, help="audit log path")

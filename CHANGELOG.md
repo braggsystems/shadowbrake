@@ -4,6 +4,41 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
+### Breaking
+
+- `@harness.tool()` now defaults to `mode="write"` instead of `mode="read"`. Add `mode="read"` to side-effect-free tools.
+- `query_` and `fetch_` were removed from the MCP `READ_PREFIXES`. Tools such as `query_db` and `fetch_url` are now treated as writes unless listed in `read_tools`.
+- `allow_args` now blocks a call that omits an allowlisted argument.
+- `live` mode now bypasses the `on_write_attempt` approval hook. Use `enforce` for gated writes.
+- `block_pii=True` now also blocks non-empty values under sensitive key names and inline `key=value` secrets.
+
+### Added
+
+- `Harness.run()` sync and async context manager for isolated per-request run state.
+- Dynamic `cost_usd` callables on `@harness.tool` and `ToolPolicy`.
+- `async def` validators and `on_write_attempt` hooks on async tools.
+- Pluggable storage protocols `KillSwitchBackend`, `SpendLedgerBackend`, and `AuditSink`, with `FileKillSwitchBackend`, `FileSpendLedgerBackend`, and `FileAuditSink`.
+- `kill_switch_backend`, `spend_ledger`, and `audit_sink` arguments on `Harness`.
+- JSON-RPC 2.0 batch support in the MCP proxy.
+- Inspection of server-to-client `sampling/createMessage` requests in the MCP proxy.
+- `find_sensitive()` and `is_credit_card()` in `shadowbrake.redaction`.
+
+### Changed
+
+- `shadow`, `enforce`, and `live` are now distinct rollout stages.
+- `deny_args` inspects nested dicts, lists, tuples, dataclasses, and objects.
+- Allowlist and denylist matching no longer treats booleans as numbers.
+- Credit card detection requires a known network prefix and a valid length as well as a Luhn checksum.
+- Async tools run kill-switch, audit, and ledger I/O in a worker thread.
+- The refund demo charges the actual refund amount.
+
+### Fixed
+
+- The MCP proxy now checks that the audit log is writable before reserving spend.
+- Per-run counters and `run_id` no longer have to be shared between concurrent requests.
+
 ## [0.2.0] - 2026-12-28
 
 ### Added
@@ -77,6 +112,7 @@ Initial release.
 - CLI: `status`, `kill`, `resume`, `inspect`, `report`, `mcp-wrap`.
 
 [Unreleased]: https://github.com/braggsystems/shadowbrake/commits/main
+[0.3.0]: https://github.com/braggsystems/shadowbrake/releases/tag/v0.3.0
 [0.2.0]: https://github.com/braggsystems/shadowbrake/commits/main
 [0.1.1]: https://github.com/braggsystems/shadowbrake/commits/main
 [0.1.0]: https://github.com/braggsystems/shadowbrake/commit/4b6e0ff

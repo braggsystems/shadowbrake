@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import contextvars
 import copy
 import functools
 import inspect
 import sys
-import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal, ParamSpec, Protocol, TypeVar, cast, overload
 
 from .audit import AuditLog, json_safe
+from .backends import AuditSink, KillSwitchBackend, SpendLedgerBackend
 from .errors import ConfigurationError, KillSwitchActiveError, PolicyViolationError
 from .killswitch import KillSwitch
 from .policy import (
@@ -22,7 +23,10 @@ from .policy import (
     PolicyEngine,
     _bind,
     _check_limit,
+    _new_run_id,
     _reject_awaitable,
+    _resolve_cost,
+    _RunState,
     _signature,
 )
 from .redaction import redact
@@ -75,7 +79,7 @@ class ShadowResult:
 class _ToolSpec:
     name: str
     kind: ToolKind
-    cost_usd: float
+    cost_usd: float | Callable[..., float]
     shadow_result: Any
     signature: inspect.Signature | None
 
@@ -87,6 +91,7 @@ class _Call:
     run_id: str
     named: dict[str, Any]
     caller: dict[str, Any]
+    cost_usd: float = 0.0
     decision: PolicyDecision | None = None
     logged: dict[str, Any] | None = None
 
@@ -139,14 +144,45 @@ def _copy_static(value: Any) -> Any:
         return value
 
 
+class _RunScope:
+    """Sync and async context manager for an isolated run."""
+
+    def __init__(self, harness: Harness, run_id: str | None) -> None:
+        self._harness = harness
+        self._run_id = run_id
+        self._token: contextvars.Token[_RunState | None] | None = None
+
+    def __enter__(self) -> Harness:
+        state = _RunState(run_id=self._run_id or _new_run_id())
+        self._token = self._harness.policy._run.set(state)
+        return self._harness
+
+    def __exit__(self, *exc: object) -> None:
+        if self._token is not None:
+            self._harness.policy._run.reset(self._token)
+            self._token = None
+
+    async def __aenter__(self) -> Harness:
+        return self.__enter__()
+
+    async def __aexit__(self, *exc: object) -> None:
+        self.__exit__(*exc)
+
+
 class Harness:
     """Wrap agent tools so writes can be shadowed, policy-checked, and killed.
 
-    Modes:
-    - shadow: reads run; writes are intercepted and never executed.
-    - enforce: writes run only if every deterministic policy passes and the kill switch is off.
-    - live: same gate as enforce, intended for production after burn-in.
-      Policies and the kill switch still apply. Live does not mean unchecked.
+    Rollout lifecycle: shadow -> enforce -> live.
+
+    - shadow: reads run under policy; writes are intercepted and never executed.
+    - enforce: writes run only after every policy check passes and the
+      on_write_attempt approval hook approves.
+    - live: writes run autonomously. The kill switch, spend ceilings, retry
+      caps, argument and PII guards, validators, and audit logging stay on;
+      only the on_write_attempt approval hook is bypassed.
+
+    Storage defaults to local files. Pass kill_switch_backend, spend_ledger,
+    and audit_sink to use shared storage instead.
     """
 
     def __init__(
@@ -160,13 +196,28 @@ class Harness:
         run_id: str | None = None,
         kill_switch: KillSwitch | None = None,
         redact_audit: bool | None = None,
+        kill_switch_backend: KillSwitchBackend | None = None,
+        spend_ledger: SpendLedgerBackend | None = None,
+        audit_sink: AuditSink | None = None,
     ) -> None:
         _validate_mode(mode)
         self.mode: HarnessMode = mode
         self.policy = policy if policy is not None else PolicyEngine()
-        self.audit = AuditLog(audit_path)
+        if spend_ledger is not None:
+            if self.policy.daily_ledger_path is not None:
+                raise ConfigurationError(
+                    "policy already uses daily_ledger_path; drop it or spend_ledger"
+                )
+            self.policy.spend_ledger = spend_ledger
         self.audit_path = Path(audit_path)
-        if kill_switch is not None:
+        self.audit = AuditLog(sink=audit_sink) if audit_sink is not None else AuditLog(audit_path)
+        if kill_switch_backend is not None:
+            if kill_switch is not None or kill_switch_path is not None:
+                raise ConfigurationError(
+                    "pass only one of kill_switch, kill_switch_path, and kill_switch_backend"
+                )
+            self.kill_switch = KillSwitch(backend=kill_switch_backend)
+        elif kill_switch is not None:
             self.kill_switch = kill_switch
         else:
             path = (
@@ -177,16 +228,36 @@ class Harness:
             self.kill_switch = KillSwitch(path)
         self.block_reads_on_kill = block_reads_on_kill or self.policy.block_reads_on_kill
         self.redact_audit = self.policy.redact_audit if redact_audit is None else redact_audit
-        self.run_id = run_id or uuid.uuid4().hex[:12]
+        self.policy._default_run.run_id = run_id or _new_run_id()
         self._override: contextvars.ContextVar[HarnessMode | None] = contextvars.ContextVar(
             f"shadowbrake_mode_{id(self):x}", default=None
         )
 
+    @property
+    def run_id(self) -> str:
+        """The run_id of the run in force for the current context."""
+        return self.policy._state.run_id
+
+    @run_id.setter
+    def run_id(self, value: str) -> None:
+        self.policy._state.run_id = value
+
+    def run(self, run_id: str | None = None) -> _RunScope:
+        """Scope an isolated run to the current thread or asyncio task.
+
+        Use with "with harness.run():" or "async with harness.run():". The
+        run_id, call counts, retry counters, and per-run spend inside the block
+        are private to this context.
+        """
+        return _RunScope(self, run_id)
+
     def new_run(self, run_id: str | None = None) -> str:
-        """Start a new run and reset per-run policy counters."""
-        self.run_id = run_id or uuid.uuid4().hex[:12]
-        self.policy.reset_run()
-        return self.run_id
+        """Start a new run and reset per-run policy counters.
+
+        Inside harness.run() this replaces only the current context's run.
+        Outside one it resets the default shared run.
+        """
+        return self.policy.reset_run(run_id)
 
     def set_mode(self, mode: HarnessMode) -> None:
         _validate_mode(mode)
@@ -243,14 +314,21 @@ class Harness:
 
     def tool(
         self,
-        mode: ToolKind = "read",
+        mode: ToolKind = "write",
         *,
-        cost_usd: float = 0.0,
+        cost_usd: float | Callable[..., float] = 0.0,
         shadow_result: Any = _UNSET,
         dry_run_return: Any = None,
         name: str | None = None,
     ) -> ToolDecorator:
         """Decorate a sync or async function as a guarded tool.
+
+        mode defaults to "write" so an unlabelled tool fails closed. Mark
+        side-effect-free tools with mode="read".
+
+        cost_usd is a fixed USD amount or a callable that receives the tool's
+        arguments and returns the cost of this call. A callable that raises or
+        returns an invalid amount blocks the call.
 
         The wrapper keeps the original signature. In shadow mode a write tool
         returns a ShadowResult instead of running. Pass shadow_result to return
@@ -260,8 +338,12 @@ class Harness:
         """
         if not isinstance(mode, str) or mode not in _VALID_KINDS:
             raise ConfigurationError(f"tool mode must be 'read' or 'write', got {mode!r}")
-        _check_limit("cost_usd", cost_usd)
-        cost = float(cost_usd or 0.0)
+        cost: float | Callable[..., float]
+        if callable(cost_usd):
+            cost = cost_usd
+        else:
+            _check_limit("cost_usd", cost_usd)
+            cost = float(cost_usd or 0.0)
         if shadow_result is not _UNSET and dry_run_return is not None:
             raise ConfigurationError("pass only one of shadow_result and dry_run_return")
         stub = shadow_result
@@ -350,7 +432,7 @@ class Harness:
                 "caller": call.caller,
                 "policy": policy,
                 "outcome": outcome,
-                "cost_usd": call.spec.cost_usd,
+                "cost_usd": call.cost_usd,
                 "diff_preview": self._diff_preview(call.spec.name, call.logged)
                 if preview
                 else None,
@@ -361,6 +443,13 @@ class Harness:
     def _log_failure(self, call: _Call, exc: BaseException) -> None:
         with contextlib.suppress(Exception):
             self._log(call, "error", error=type(exc).__name__)
+
+    async def _alog(self, call: _Call, outcome: str, **kwargs: Any) -> dict[str, Any]:
+        return await asyncio.shield(asyncio.to_thread(self._log, call, outcome, **kwargs))
+
+    async def _alog_failure(self, call: _Call, exc: BaseException) -> None:
+        with contextlib.suppress(Exception):
+            await asyncio.shield(asyncio.to_thread(self._log_failure, call, exc))
 
     def _enforce_kill(self, call: _Call) -> None:
         if call.spec.kind != "write" and not self.block_reads_on_kill:
@@ -376,39 +465,9 @@ class Harness:
             source=info.get("source"),
         )
 
-    def _evaluate(
-        self,
-        fn: Callable[..., Any],
-        call: _Call,
-        raw: dict[str, Any],
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> PolicyDecision:
-        spec = call.spec
-        if type(self.policy).evaluate is not PolicyEngine.evaluate:
-            return self.policy.evaluate(
-                tool=spec.name,
-                tool_mode=spec.kind,
-                args=args,
-                kwargs=kwargs,
-                cost_usd=spec.cost_usd,
-                fn=fn,
-                harness_mode=call.mode,
-                run_id=call.run_id,
-            )
-        return self.policy._evaluate_named(
-            tool=spec.name,
-            tool_mode=spec.kind,
-            named=raw,
-            cost_usd=spec.cost_usd,
-            harness_mode=call.mode,
-            run_id=call.run_id,
-            safe=call.named,
-        )
-
-    def _prepare(
-        self, fn: Callable[..., Any], spec: _ToolSpec, args: tuple[Any, ...], kwargs: dict[str, Any]
-    ) -> _Call:
+    def _start(
+        self, spec: _ToolSpec, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> tuple[_Call, dict[str, Any]]:
         mode = self.effective_mode
         _validate_mode(mode)
         raw = _bind(spec.signature, args, kwargs)
@@ -419,15 +478,60 @@ class Harness:
             named=json_safe(raw),
             caller=_caller_metadata(),
         )
-        self._enforce_kill(call)
-        decision = self._evaluate(fn, call, raw, args, kwargs)
-        call.decision = decision
+        return call, raw
+
+    def _price(self, call: _Call, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+        cost = call.spec.cost_usd
+        if not callable(cost):
+            call.cost_usd = cost
+            return
+        try:
+            call.cost_usd = _resolve_cost(cost, call.spec.signature, args, kwargs)
+        except Exception as exc:
+            call.decision = PolicyDecision(
+                allowed=False,
+                reasons=[f"cost_usd callable failed: {type(exc).__name__}"],
+                rules=["cost"],
+            )
+
+    def _overridden(self) -> bool:
+        return type(self.policy).evaluate is not PolicyEngine.evaluate
+
+    def _evaluate_override(
+        self, fn: Callable[..., Any], call: _Call, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> PolicyDecision:
+        return self.policy.evaluate(
+            tool=call.spec.name,
+            tool_mode=call.spec.kind,
+            args=args,
+            kwargs=kwargs,
+            cost_usd=call.cost_usd,
+            fn=fn,
+            harness_mode=call.mode,
+            run_id=call.run_id,
+        )
+
+    def _policy_args(self, call: _Call, raw: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "tool": call.spec.name,
+            "tool_mode": call.spec.kind,
+            "named": raw,
+            "cost_usd": call.cost_usd,
+            "harness_mode": call.mode,
+            "run_id": call.run_id,
+            "safe": call.named,
+        }
+
+    def _finish(self, call: _Call) -> _Call:
+        decision = call.decision
+        assert decision is not None
+        spec = call.spec
         if decision.allowed:
             # The kill switch may have tripped while a validator or approval hook ran.
             self._enforce_kill(call)
-            shadowed = spec.kind == "write" and mode == "shadow"
+            shadowed = spec.kind == "write" and call.mode == "shadow"
             decision = self.policy._reserve(
-                decision, spec.cost_usd, counts_toward_daily=not shadowed
+                decision, call.cost_usd, counts_toward_daily=not shadowed
             )
             call.decision = decision
         if not decision.allowed:
@@ -442,9 +546,42 @@ class Harness:
             )
         return call
 
-    def _shadow(self, call: _Call, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+    def _prepare(
+        self, fn: Callable[..., Any], spec: _ToolSpec, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> _Call:
+        call, raw = self._start(spec, args, kwargs)
+        self._enforce_kill(call)
+        self._price(call, args, kwargs)
+        if call.decision is None:
+            if self._overridden():
+                call.decision = self._evaluate_override(fn, call, args, kwargs)
+            else:
+                call.decision = self.policy._evaluate_named(**self._policy_args(call, raw))
+        return self._finish(call)
+
+    async def _aprepare(
+        self, fn: Callable[..., Any], spec: _ToolSpec, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> _Call:
+        call, raw = self._start(spec, args, kwargs)
+        try:
+            await asyncio.to_thread(self._enforce_kill, call)
+            self._price(call, args, kwargs)
+            if call.decision is None:
+                if self._overridden():
+                    call.decision = await asyncio.to_thread(
+                        self._evaluate_override, fn, call, args, kwargs
+                    )
+                else:
+                    call.decision = await self.policy._evaluate_named_async(
+                        **self._policy_args(call, raw)
+                    )
+            return await asyncio.to_thread(self._finish, call)
+        except asyncio.CancelledError as exc:
+            await self._alog_failure(call, exc)
+            raise
+
+    def _shadow_value(self, call: _Call, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         spec = call.spec
-        self._log(call, "shadow_intercepted", preview=True)
         stub = spec.shadow_result
         if stub is _UNSET:
             arguments = copy.deepcopy(call.named)
@@ -452,12 +589,23 @@ class Harness:
                 tool=spec.name,
                 arguments=arguments,
                 diff_preview=self._diff_preview(spec.name, copy.deepcopy(arguments)),
-                cost_usd=spec.cost_usd,
+                cost_usd=call.cost_usd,
                 run_id=call.run_id,
             )
         if callable(stub) and not isinstance(stub, type):
             return stub(*args, **kwargs)
         return _copy_static(stub)
+
+    def _shadow(self, call: _Call, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        self._log(call, "shadow_intercepted", preview=True)
+        return self._shadow_value(call, args, kwargs)
+
+    async def _ashadow(self, call: _Call, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        await self._alog(call, "shadow_intercepted", preview=True)
+        value = self._shadow_value(call, args, kwargs)
+        if inspect.isawaitable(value):
+            value = await value
+        return value
 
     def _invoke_sync(
         self, fn: Callable[..., Any], spec: _ToolSpec, args: tuple[Any, ...], kwargs: dict[str, Any]
@@ -478,18 +626,15 @@ class Harness:
     async def _invoke_async(
         self, fn: Callable[..., Any], spec: _ToolSpec, args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> Any:
-        call = self._prepare(fn, spec, args, kwargs)
+        call = await self._aprepare(fn, spec, args, kwargs)
         if spec.kind == "write" and call.mode == "shadow":
-            value = self._shadow(call, args, kwargs)
-            if inspect.isawaitable(value):
-                value = await value
-            return value
+            return await self._ashadow(call, args, kwargs)
         try:
             result = await fn(*args, **kwargs)
         except BaseException as exc:
-            self._log_failure(call, exc)
+            await self._alog_failure(call, exc)
             raise
-        self._log(call, "executed")
+        await self._alog(call, "executed")
         return result
 
     def _invoke_gen(
@@ -515,23 +660,20 @@ class Harness:
     async def _invoke_async_gen(
         self, fn: Callable[..., Any], spec: _ToolSpec, args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> AsyncGenerator[Any, None]:
-        call = self._prepare(fn, spec, args, kwargs)
+        call = await self._aprepare(fn, spec, args, kwargs)
         if spec.kind == "write" and call.mode == "shadow":
-            value = self._shadow(call, args, kwargs)
-            if inspect.isawaitable(value):
-                value = await value
-            yield value
+            yield await self._ashadow(call, args, kwargs)
             return
         inner = fn(*args, **kwargs)
         try:
             async for item in inner:
                 yield item
         except GeneratorExit:
-            self._log(call, "executed")
+            await self._alog(call, "executed")
             raise
         except BaseException as exc:
-            self._log_failure(call, exc)
+            await self._alog_failure(call, exc)
             raise
         finally:
             await inner.aclose()
-        self._log(call, "executed")
+        await self._alog(call, "executed")

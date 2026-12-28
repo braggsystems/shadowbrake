@@ -3,6 +3,14 @@
 from __future__ import annotations
 
 from .audit import AuditLog, burn_in_report, verify_chain
+from .backends import (
+    AuditSink,
+    FileAuditSink,
+    FileKillSwitchBackend,
+    FileSpendLedgerBackend,
+    KillSwitchBackend,
+    SpendLedgerBackend,
+)
 from .errors import (
     AuditLogError,
     ConfigurationError,
@@ -15,22 +23,28 @@ from .killswitch import KillSwitch
 from .policy import Policy, PolicyDecision, PolicyEngine, ToolPolicy
 from .redaction import redact
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "AuditLog",
     "AuditLogError",
+    "AuditSink",
     "ConfigurationError",
+    "FileAuditSink",
+    "FileKillSwitchBackend",
+    "FileSpendLedgerBackend",
     "Harness",
     "HarnessMode",
     "KillSwitch",
     "KillSwitchActiveError",
+    "KillSwitchBackend",
     "Policy",
     "PolicyDecision",
     "PolicyEngine",
     "PolicyViolationError",
     "ShadowResult",
     "ShadowbrakeError",
+    "SpendLedgerBackend",
     "ToolKind",
     "ToolPolicy",
     "__version__",

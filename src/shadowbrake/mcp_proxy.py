@@ -10,14 +10,16 @@ import signal
 import subprocess
 import sys
 import threading
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any, Literal
 
 from .audit import AuditLog, json_safe
+from .backends import AuditSink
 from .errors import AuditLogError, ConfigurationError, ShadowbrakeError
 from .killswitch import KillSwitch
-from .policy import PolicyEngine
+from .policy import PolicyDecision, PolicyEngine
 from .redaction import redact
 
 __all__ = ["MCPShadowProxy", "classify_tool", "run_mcp_proxy"]
@@ -46,11 +48,9 @@ READ_PREFIXES = (
     "list_",
     "read_",
     "search_",
-    "fetch_",
     "find_",
     "describe_",
     "lookup_",
-    "query_",
 )
 
 _WRITE_TOKENS = ("create_", "delete_", "update_", "send_", "refund_", "drop_")
@@ -70,7 +70,11 @@ def classify_tool(
     write_tools: Iterable[str] | None = None,
     read_tools: Iterable[str] | None = None,
 ) -> Literal["read", "write"]:
-    """Return 'write' or 'read'. Explicit lists win. Unknown tools are treated as writes."""
+    """Return 'write' or 'read'. Explicit lists win. Unknown tools are treated as writes.
+
+    Ambiguous prefixes such as query_ and fetch_ are not treated as reads; list
+    those tools in read_tools if they are known to be side-effect free.
+    """
     writes = {t.strip() for t in (write_tools or []) if t and t.strip()}
     reads = {t.strip() for t in (read_tools or []) if t and t.strip()}
     if name in writes:
@@ -184,6 +188,15 @@ def _valid_id(req_id: Any) -> bool:
     return req_id is None or (isinstance(req_id, (str, int)) and not isinstance(req_id, bool))
 
 
+@dataclass
+class _Batch:
+    client_out: IO[bytes]
+    framing: str
+    replies: dict[int, dict[str, Any]] = field(default_factory=dict)
+    waiting: int = 0
+    sealed: bool = False
+
+
 class MCPShadowProxy:
     """Interpose Shadowbrake controls between an MCP client and a stdio MCP server."""
 
@@ -200,6 +213,7 @@ class MCPShadowProxy:
         block_reads_on_kill: bool = False,
         run_id: str = "mcp",
         redact_audit: bool | None = None,
+        audit_sink: AuditSink | None = None,
     ) -> None:
         if not command:
             raise ConfigurationError("MCP server command is required")
@@ -211,7 +225,7 @@ class MCPShadowProxy:
         self.mode = resolved
         self.write_tools = [*self.policy.write_tools, *(write_tools or [])]
         self.read_tools = [*self.policy.read_tools, *(read_tools or [])]
-        self.audit = AuditLog(audit_path)
+        self.audit = AuditLog(sink=audit_sink) if audit_sink is not None else AuditLog(audit_path)
         self.kill_switch = kill_switch or KillSwitch(Path(audit_path).parent / "killswitch")
         self.block_reads_on_kill = block_reads_on_kill or self.policy.block_reads_on_kill
         self.redact_audit = self.policy.redact_audit if redact_audit is None else redact_audit
@@ -224,6 +238,8 @@ class MCPShadowProxy:
         self._pending: dict[Any, dict[str, Any]] = {}
         self._pending_lock = threading.RLock()
         self._server_failed = False
+        self._child_stdin: IO[bytes] | None = None
+        self._batched: dict[Any, tuple[_Batch, int]] = {}
 
     def _log(self, **event: Any) -> None:
         policy = event.get("policy")
@@ -251,22 +267,81 @@ class MCPShadowProxy:
     def _handle_client_message(
         self, msg: Any, child_stdin: IO[bytes], client_out: IO[bytes]
     ) -> None:
-        if not isinstance(msg, dict):
+        self._child_stdin = child_stdin
+        if isinstance(msg, list):
+            self._handle_batch(msg, child_stdin, client_out)
+            return
+        self._handle_one(
+            msg,
+            lambda m: self._forward(child_stdin, m),
+            lambda r: self._reply(client_out, r),
+        )
+
+    def _handle_batch(
+        self, items: list[Any], child_stdin: IO[bytes], client_out: IO[bytes]
+    ) -> None:
+        if not items:
             self._reply(client_out, _error_response(None, "Invalid Request", INVALID_REQUEST))
             return
+        batch = _Batch(client_out, self._client_framing)
+        seen: set[Any] = set()
+        for index, item in enumerate(items):
+
+            def reply(response: dict[str, Any], index: int = index) -> None:
+                with self._pending_lock:
+                    batch.replies[index] = response
+
+            def forward(m: dict[str, Any], index: int = index) -> None:
+                if "method" in m and "id" in m and _valid_id(m["id"]):
+                    with self._pending_lock:
+                        self._batched[m["id"]] = (batch, index)
+                        batch.waiting += 1
+                self._forward(child_stdin, m)
+
+            if isinstance(item, dict) and "method" in item and "id" in item:
+                req_id = item["id"]
+                if not _valid_id(req_id):
+                    reply(_error_response(None, "Invalid Request id", INVALID_REQUEST))
+                    continue
+                with self._pending_lock:
+                    in_flight = req_id in self._batched or req_id in self._pending
+                if req_id in seen or in_flight:
+                    reply(_error_response(req_id, "Duplicate request id", INVALID_REQUEST))
+                    continue
+                seen.add(req_id)
+            self._handle_one(item, forward, reply)
+        with self._pending_lock:
+            batch.sealed = True
+            self._flush_batch(batch)
+
+    def _flush_batch(self, batch: _Batch) -> None:
+        if batch.sealed and batch.waiting == 0 and batch.replies:
+            payload = [batch.replies[i] for i in sorted(batch.replies)]
+            batch.replies = {}
+            _write_message(batch.client_out, payload, batch.framing, self._out_lock)
+
+    def _handle_one(
+        self,
+        msg: Any,
+        forward: Callable[[dict[str, Any]], None],
+        reply: Callable[[dict[str, Any]], None],
+    ) -> None:
+        if not isinstance(msg, dict):
+            reply(_error_response(None, "Invalid Request", INVALID_REQUEST))
+            return
         if msg.get("method") != "tools/call":
-            self._forward(child_stdin, msg)
+            forward(msg)
             return
 
         is_notification = "id" not in msg
         req_id = msg.get("id")
         if not _valid_id(req_id):
-            self._reply(client_out, _error_response(None, "Invalid Request id", INVALID_REQUEST))
+            reply(_error_response(None, "Invalid Request id", INVALID_REQUEST))
             return
 
         def respond(response: dict[str, Any]) -> None:
             if not is_notification:
-                self._reply(client_out, response)
+                reply(response)
 
         params = msg.get("params")
         tool = params.get("name") if isinstance(params, dict) else None
@@ -278,7 +353,16 @@ class MCPShadowProxy:
             return
 
         kind = classify_tool(tool, write_tools=self.write_tools, read_tools=self.read_tools)
-        cost = self.policy.cost_for(tool)
+        cost_error: PolicyDecision | None = None
+        try:
+            cost = self.policy.cost_for(tool, arguments)
+        except Exception as exc:
+            cost = 0.0
+            cost_error = PolicyDecision(
+                allowed=False,
+                reasons=[f"cost_usd callable failed: {type(exc).__name__}"],
+                rules=["cost"],
+            )
         base: dict[str, Any] = {
             "tool": tool,
             "tool_mode": kind,
@@ -289,7 +373,7 @@ class MCPShadowProxy:
         if self._kill_blocked(kind, base, req_id, respond):
             return
 
-        decision = self.policy.evaluate(
+        decision = cost_error or self.policy.evaluate(
             tool=tool,
             tool_mode=kind,
             args=(),
@@ -315,6 +399,8 @@ class MCPShadowProxy:
                 if duplicate:
                     respond(_error_response(req_id, "Duplicate request id", INVALID_REQUEST))
                     return
+            # Confirm the call can be audited before charging any budget.
+            self.audit.check_writable()
             decision = self.policy._reserve(decision, cost, counts_toward_daily=not shadowed)
             base["policy"] = decision.to_dict()
         if not decision.allowed:
@@ -338,10 +424,9 @@ class MCPShadowProxy:
             )
             return
 
-        self.audit.check_writable()
         with self._pending_lock:
             self._pending[req_id] = base
-        self._forward(child_stdin, msg)
+        forward(msg)
 
     def _kill_blocked(self, kind: str, base: dict[str, Any], req_id: Any, respond: Any) -> bool:
         if kind != "write" and not self.block_reads_on_kill:
@@ -354,7 +439,46 @@ class MCPShadowProxy:
         respond(_error_response(req_id, f"Kill switch is active: {reason}"))
         return True
 
+    def _sampling_allowed(self, msg: dict[str, Any]) -> bool:
+        base: dict[str, Any] = {
+            "event": "mcp_sampling",
+            "tool": "sampling/createMessage",
+            "arguments": msg.get("params") or {},
+        }
+        info = self.kill_switch.status()
+        if info["active"]:
+            self._log(**base, outcome="kill_blocked", error=info.get("reason"))
+            reason = info.get("reason") or "kill switch active"
+            if "id" in msg and self._child_stdin is not None:
+                self._forward(
+                    self._child_stdin,
+                    _error_response(msg["id"], f"Kill switch is active: {reason}"),
+                )
+            return False
+        if self.mode == "shadow":
+            self._log(**base, outcome="sampling_observed")
+        return True
+
     def _handle_server_message(self, msg: Any, client_out: IO[bytes]) -> None:
+        if isinstance(msg, list):
+            kept = [
+                item
+                for item in msg
+                if not (
+                    isinstance(item, dict)
+                    and item.get("method") == "sampling/createMessage"
+                    and not self._sampling_allowed(item)
+                )
+            ]
+            if kept:
+                _write_message(client_out, kept, self._client_framing, self._out_lock)
+            return
+        if (
+            isinstance(msg, dict)
+            and msg.get("method") == "sampling/createMessage"
+            and not self._sampling_allowed(msg)
+        ):
+            return
         if isinstance(msg, dict) and "method" not in msg and "id" in msg:
             req_id = msg["id"]
             meta = None
@@ -367,6 +491,15 @@ class MCPShadowProxy:
                     isinstance(result, dict) and result.get("isError") is True
                 )
                 self._log(**meta, outcome="error" if failed else "executed")
+            if _valid_id(req_id):
+                with self._pending_lock:
+                    slot = self._batched.pop(req_id, None)
+                    if slot is not None:
+                        batch, index = slot
+                        batch.replies[index] = msg
+                        batch.waiting -= 1
+                        self._flush_batch(batch)
+                        return
         _write_message(client_out, msg, self._client_framing, self._out_lock)
 
     def _pump_server(self, child_stdout: IO[bytes], client_out: IO[bytes]) -> None:
@@ -427,6 +560,7 @@ class MCPShadowProxy:
             child.kill()
             raise RuntimeError("failed to open MCP server pipes")
 
+        self._child_stdin = child_stdin
         restore = _install_signal_handlers()
         thread = threading.Thread(
             target=self._pump_server, args=(child_stdout, client_out), daemon=True
@@ -507,6 +641,7 @@ class MCPShadowProxy:
             with self._pending_lock:
                 leftover = list(self._pending.values())
                 self._pending.clear()
+            self._abandon_batches()
             for meta in leftover:
                 with contextlib.suppress(AuditLogError, OSError):
                     self._log(**meta, outcome="error", error="server exited before responding")
@@ -516,6 +651,18 @@ class MCPShadowProxy:
             return 1
         code = child.returncode or 0
         return 128 - code if code < 0 else code
+
+    def _abandon_batches(self) -> None:
+        with self._pending_lock:
+            for req_id, (batch, index) in list(self._batched.items()):
+                batch.replies[index] = _error_response(
+                    req_id, "server exited before responding", INTERNAL_ERROR
+                )
+                batch.waiting -= 1
+                batch.sealed = True
+                with contextlib.suppress(OSError, ValueError):
+                    self._flush_batch(batch)
+            self._batched.clear()
 
 
 class _Terminated(BaseException):

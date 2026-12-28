@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import contextvars
+import dataclasses
+import enum
 import hashlib
 import inspect
 import json
@@ -10,16 +14,23 @@ import math
 import os
 import re
 import threading
+import uuid
+from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TypeVar
 
-from ._io import atomic_write_text, sidecar_lock
-from ._serialize import json_safe
-from .errors import ConfigurationError, ShadowbrakeError
-from .redaction import PII_PATTERNS, find_pii, iter_strings, redact
+from ._serialize import MAX_DEPTH, json_safe
+from .backends import (
+    FileSpendLedgerBackend,
+    SpendLedgerBackend,
+    _LedgerError,
+    _MemorySpendLedger,
+)
+from .errors import ConfigurationError
+from .redaction import PII_PATTERNS, find_sensitive, iter_strings, redact
 
 __all__ = ["PII_PATTERNS", "Policy", "PolicyDecision", "PolicyEngine", "ToolPolicy"]
 
@@ -54,13 +65,14 @@ class ToolPolicy:
     deny_args: dict[str, list[Any]] | None = None
     validators: list[Callable[..., Any]] = field(default_factory=list)
     block_pii: bool | None = None
-    cost_usd: float | None = None
+    cost_usd: float | Callable[..., float] | None = None
     shadow_result: Any = None
 
     def __post_init__(self) -> None:
         _check_limit("max_calls", self.max_calls)
         _check_limit("max_identical_repeats", self.max_identical_repeats)
-        _check_limit("cost_usd", self.cost_usd)
+        if not callable(self.cost_usd):
+            _check_limit("cost_usd", self.cost_usd)
 
 
 def _fingerprint(tool: str, named: dict[str, Any]) -> str:
@@ -143,16 +155,167 @@ def _compile_patterns(
     return compiled
 
 
-class _LedgerError(ShadowbrakeError):
-    pass
+def _new_run_id() -> str:
+    return uuid.uuid4().hex[:12]
+
+
+@dataclass
+class _RunState:
+    """Per-run counters for one scoped run."""
+
+    run_id: str = field(default_factory=_new_run_id)
+    calls: dict[str, int] = field(default_factory=dict)
+    identical: dict[str, int] = field(default_factory=dict)
+    run_spend_usd: float = 0.0
+
+
+def _same(a: Any, b: Any) -> bool:
+    """Equality that never treats a bool as equal to a number."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a is b
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return type(a) is type(b) and len(a) == len(b) and all(map(_same, a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
+    return bool(a == b)
+
+
+def _contains(values: Any, candidate: Any) -> bool:
+    return any(_same(candidate, value) for value in values)
+
+
+def _key_name(key: Any) -> Any:
+    return key.value if isinstance(key, enum.Enum) else key
+
+
+def _children(value: Any) -> tuple[list[tuple[Any, Any]], list[Any]]:
+    """Return (named fields, positional items) of a container."""
+    if isinstance(value, Mapping):
+        return list(value.items()), []
+    if isinstance(value, tuple) and hasattr(value, "_asdict"):
+        return list(value._asdict().items()), []
+    if isinstance(value, (list, tuple, set, frozenset, deque)):
+        return [], list(value)
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return [(f.name, getattr(value, f.name, None)) for f in dataclasses.fields(value)], []
+    cls: Any = type(value)
+    if cls.__repr__ is object.__repr__:
+        state = getattr(value, "__dict__", None)
+        fields: list[tuple[Any, Any]] = list(state.items()) if isinstance(state, dict) else []
+        for klass in cls.__mro__:
+            slots = klass.__dict__.get("__slots__", ())
+            for slot in (slots,) if isinstance(slots, str) else slots:
+                if slot not in ("__dict__", "__weakref__") and hasattr(value, slot):
+                    fields.append((slot, getattr(value, slot)))
+        return fields, []
+    return [], []
+
+
+def _find_denied(named: dict[str, Any], deny: Mapping[str, Any]) -> Iterator[tuple[str, Any]]:
+    """Yield (key, value) for every denylisted field anywhere inside named."""
+    stack: list[tuple[Any, int]] = [(named, 0)]
+    seen: set[int] = set()
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, (str, bytes, int, float, type(None))) or id(node) in seen:
+            continue
+        seen.add(id(node))
+        fields, items = _children(node)
+        if depth >= MAX_DEPTH and (fields or items):
+            raise ValueError("arguments nested too deeply to inspect")
+        for key, value in fields:
+            name = _key_name(key)
+            if isinstance(name, str) and name in deny:
+                denied = deny[name]
+                candidates = [value]
+                if isinstance(value, (list, tuple, set, frozenset)):
+                    candidates.extend(value)
+                if any(_contains(denied, c) for c in candidates):
+                    yield name, value
+            stack.append((value, depth + 1))
+        stack.extend((item, depth + 1) for item in items)
+
+
+def _resolve_cost(
+    cost_fn: Callable[..., Any],
+    sig: inspect.Signature | None,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> float:
+    """Call a dynamic cost function and validate its result."""
+    cost_sig = _signature(cost_fn)
+    bound: dict[str, Any] | None = None
+    if sig is not None:
+        with contextlib.suppress(TypeError):
+            b = sig.bind(*args, **kwargs)
+            b.apply_defaults()
+            bound = dict(b.arguments)
+            for key, param in sig.parameters.items():
+                if param.kind is inspect.Parameter.VAR_KEYWORD:
+                    bound.update(bound.pop(key))
+    elif not args:
+        bound = dict(kwargs)
+    result: Any
+    if bound is not None and cost_sig is not None and _accepts_named(cost_sig, bound):
+        positional: list[Any] = []
+        keywords: dict[str, Any] = {}
+        for key, param in cost_sig.parameters.items():
+            if param.kind is inspect.Parameter.VAR_KEYWORD:
+                keywords.update({k: v for k, v in bound.items() if k not in cost_sig.parameters})
+            elif key in bound:
+                if param.kind is inspect.Parameter.POSITIONAL_ONLY:
+                    positional.append(bound[key])
+                else:
+                    keywords[key] = bound[key]
+        result = cost_fn(*positional, **keywords)
+    else:
+        result = cost_fn(*args, **kwargs)
+    _reject_awaitable(result, "cost_usd callable must be synchronous")
+    if result is None:
+        raise ConfigurationError("cost_usd callable returned None")
+    _check_limit("cost_usd", result)
+    return float(result)
+
+
+def _accepts_named(cost_sig: inspect.Signature, bound: dict[str, Any]) -> bool:
+    params = cost_sig.parameters
+    if not params:
+        return False
+    for key, param in params.items():
+        if param.kind is inspect.Parameter.VAR_POSITIONAL:
+            return False
+        if param.kind is inspect.Parameter.VAR_KEYWORD or key in bound:
+            continue
+        if param.default is inspect.Parameter.empty:
+            return False
+    return True
+
+
+def _validator_verdict(vname: str, result: Any, decision: PolicyDecision) -> None:
+    if result is False:
+        decision.reasons.append(f"custom validator {vname} rejected the call")
+        decision.rules.append("validator")
+    elif isinstance(result, str) and result:
+        decision.reasons.append(result)
+        decision.rules.append("validator")
+
+
+def _approval_verdict(verdict: Any, decision: PolicyDecision) -> None:
+    if verdict is False:
+        decision.reasons.append("approval hook denied the write")
+        decision.rules.append("approval")
 
 
 class PolicyEngine:
     """Evaluate tool calls against deterministic limits.
 
-    Counters are per harness run and safe to share across threads. Daily spend
-    is persisted so a ceiling survives process restarts and is shared across
-    processes that use the same ledger.
+    Per-run counters live in a ContextVar-scoped run state. Outside a scoped
+    run (see Harness.run) every caller shares one default run. Daily spend is
+    kept in a SpendLedgerBackend: a local file by default, or any custom
+    backend passed as spend_ledger.
+
+    on_write_attempt is consulted for writes in shadow and enforce mode and is
+    bypassed in live mode.
     """
 
     def __init__(
@@ -171,12 +334,15 @@ class PolicyEngine:
         deny_args: dict[str, list[Any]] | None = None,
         blocked_patterns: Mapping[str, str] | list[str] | None = None,
         default_cost_usd: float = 0.0,
+        spend_ledger: SpendLedgerBackend | None = None,
     ) -> None:
         _check_limit("max_calls_per_tool", max_calls_per_tool)
         _check_limit("max_identical_repeats", max_identical_repeats)
         _check_limit("spend_ceiling_usd", spend_ceiling_usd)
         _check_limit("daily_spend_ceiling_usd", daily_spend_ceiling_usd)
         _check_limit("default_cost_usd", default_cost_usd)
+        if spend_ledger is not None and daily_ledger_path is not None:
+            raise ConfigurationError("pass only one of daily_ledger_path and spend_ledger")
         self.max_calls_per_tool = max_calls_per_tool
         self.max_identical_repeats = max_identical_repeats
         self.spend_ceiling_usd = spend_ceiling_usd
@@ -184,7 +350,12 @@ class PolicyEngine:
         self.block_pii = block_pii
         self.on_write_attempt = on_write_attempt
         self.tool_policies = dict(tool_policies or {})
-        self.daily_ledger_path = Path(daily_ledger_path) if daily_ledger_path else None
+        self._daily_ledger_path: Path | None = None
+        self._ledger: SpendLedgerBackend = _MemorySpendLedger()
+        if spend_ledger is not None:
+            self.spend_ledger = spend_ledger
+        else:
+            self.daily_ledger_path = Path(daily_ledger_path) if daily_ledger_path else None
         self.validators = list(validators or [])
         self.allow_args = allow_args
         self.deny_args = deny_args
@@ -197,10 +368,59 @@ class PolicyEngine:
         self.block_reads_on_kill = False
         self.redact_audit = True
         self._lock = threading.RLock()
-        self._calls: dict[str, int] = {}
-        self._identical: dict[str, int] = {}
-        self._memory_ledger: dict[str, float] = {}
-        self.run_spend_usd = 0.0
+        self._default_run = _RunState()
+        self._run: contextvars.ContextVar[_RunState | None] = contextvars.ContextVar(
+            f"shadowbrake_run_{id(self):x}", default=None
+        )
+
+    @property
+    def daily_ledger_path(self) -> Path | None:
+        return self._daily_ledger_path
+
+    @daily_ledger_path.setter
+    def daily_ledger_path(self, path: str | Path | None) -> None:
+        self._daily_ledger_path = Path(path) if path else None
+        self._ledger = (
+            FileSpendLedgerBackend(self._daily_ledger_path)
+            if self._daily_ledger_path is not None
+            else _MemorySpendLedger()
+        )
+
+    @property
+    def spend_ledger(self) -> SpendLedgerBackend:
+        """The backend holding daily spend."""
+        return self._ledger
+
+    @spend_ledger.setter
+    def spend_ledger(self, backend: SpendLedgerBackend) -> None:
+        if not isinstance(backend, SpendLedgerBackend):
+            raise ConfigurationError("spend_ledger must implement SpendLedgerBackend")
+        self._ledger = backend
+        self._daily_ledger_path = (
+            backend.path if isinstance(backend, FileSpendLedgerBackend) else None
+        )
+
+    @property
+    def _state(self) -> _RunState:
+        scoped = self._run.get()
+        return scoped if scoped is not None else self._default_run
+
+    @property
+    def _calls(self) -> dict[str, int]:
+        return self._state.calls
+
+    @property
+    def _identical(self) -> dict[str, int]:
+        return self._state.identical
+
+    @property
+    def run_spend_usd(self) -> float:
+        """Spend charged to the current run."""
+        return self._state.run_spend_usd
+
+    @run_spend_usd.setter
+    def run_spend_usd(self, value: float) -> None:
+        self._state.run_spend_usd = value
 
     @classmethod
     def from_dict(
@@ -221,103 +441,89 @@ class PolicyEngine:
 
         return load_policy(cls, Path(path))
 
-    def reset_run(self) -> None:
-        """Clear per-run counters and spend."""
+    def reset_run(self, run_id: str | None = None) -> str:
+        """Start a fresh run in the current context and return its run_id.
+
+        Inside a scoped run only that context's run state is replaced.
+        Otherwise the default run state is reset.
+        """
+        state = _RunState(run_id=run_id or _new_run_id())
         with self._lock:
-            self._calls = {}
-            self._identical = {}
-            self.run_spend_usd = 0.0
+            if self._run.get() is not None:
+                self._run.set(state)
+            else:
+                self._default_run = state
+        return state.run_id
 
     def _tool_policy(self, tool: str) -> ToolPolicy:
         return self.tool_policies.get(tool) or ToolPolicy()
 
-    def cost_for(self, tool: str) -> float:
+    def cost_for(self, tool: str, arguments: dict[str, Any] | None = None) -> float:
         """Return the configured per-call cost for tool."""
         cost = self._tool_policy(tool).cost_usd
+        if callable(cost):
+            return _resolve_cost(cost, None, (), dict(arguments or {}))
         return float(cost) if cost is not None else self.default_cost_usd
 
-    @contextlib.contextmanager
-    def _ledger_guard(self) -> Iterator[None]:
-        if self.daily_ledger_path is None:
-            yield
-            return
-        with sidecar_lock(self.daily_ledger_path):
-            yield
-
-    def _load_ledger(self) -> dict[str, float]:
-        if self.daily_ledger_path is None:
-            return dict(self._memory_ledger)
-        try:
-            raw = self.daily_ledger_path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            return {}
-        except (OSError, ValueError) as exc:
-            raise _LedgerError(f"daily ledger unreadable: {exc}") from exc
-        try:
-            loaded = json.loads(raw)
-            if not isinstance(loaded, dict):
-                raise ValueError("ledger is not a JSON object")
-            data: dict[str, float] = {}
-            for k, v in loaded.items():
-                if isinstance(v, bool) or not isinstance(v, (int, float)):
-                    raise ValueError(f"ledger value for {k!r} is not a number")
-                amount = float(v)
-                if not math.isfinite(amount) or amount < 0:
-                    raise ValueError(f"ledger value for {k!r} is invalid")
-                data[str(k)] = amount
-        except (ValueError, OverflowError, RecursionError) as exc:
-            raise _LedgerError(f"daily ledger corrupt: {exc}") from exc
-        return data
-
     def _daily_spend(self) -> float:
-        return self._load_ledger().get(_today(), 0.0)
+        try:
+            value = self._ledger.current_spend(_today())
+            _check_limit("daily spend", value)
+            return float(value)
+        except _LedgerError:
+            raise
+        except Exception as exc:
+            raise _LedgerError(f"daily ledger unreadable: {exc}") from exc
+
+    def _charge_daily(self, cost: float, ceiling: float | None) -> bool:
+        try:
+            return bool(self._ledger.reserve(_today(), cost, ceiling))
+        except _LedgerError:
+            raise
+        except Exception as exc:
+            raise _LedgerError(f"daily ledger update failed: {exc}") from exc
 
     def record_spend(self, cost_usd: float, *, counts_toward_daily: bool) -> None:
         """Add cost_usd to the run total and optionally the daily ledger."""
         _check_limit("cost_usd", cost_usd)
         cost = float(cost_usd or 0.0)
         with self._lock:
-            if counts_toward_daily and cost:
-                with self._ledger_guard():
-                    data = self._load_ledger()
-                    day = _today()
-                    data[day] = data.get(day, 0.0) + cost
-                    if self.daily_ledger_path is None:
-                        self._memory_ledger = {day: data[day]}
-                    else:
-                        atomic_write_text(
-                            self.daily_ledger_path,
-                            json.dumps(data, indent=2, sort_keys=True) + "\n",
-                        )
-            self.run_spend_usd += cost
+            if counts_toward_daily and cost and not self._charge_daily(cost, None):
+                raise _LedgerError("daily ledger refused the charge")
+            self._state.run_spend_usd += cost
 
-    def _spend_violations(self, cost: float) -> list[tuple[str, str]]:
-        found: list[tuple[str, str]] = []
+    def _run_violation(self, cost: float) -> list[tuple[str, str]]:
         projected = self.run_spend_usd + cost
         if self.spend_ceiling_usd is not None and projected > self.spend_ceiling_usd + _EPSILON:
-            found.append(
+            return [
                 (
                     "spend_ceiling",
                     f"run spend ceiling exceeded: projected ${projected:.4f} "
                     f"> ceiling ${self.spend_ceiling_usd:.4f}",
                 )
-            )
-        if self.daily_spend_ceiling_usd is not None:
-            try:
-                daily_projected = self._daily_spend() + cost
-            except _LedgerError as exc:
-                found.append(("daily_spend_ceiling", str(exc)))
-                return found
-            # Shadow estimates do not hit the daily ledger, but a projected breach still blocks.
-            if daily_projected > self.daily_spend_ceiling_usd + _EPSILON:
-                found.append(
-                    (
-                        "daily_spend_ceiling",
-                        f"daily spend ceiling exceeded: projected ${daily_projected:.4f} "
-                        f"> ceiling ${self.daily_spend_ceiling_usd:.4f}",
-                    )
+            ]
+        return []
+
+    def _daily_violation(self, cost: float) -> list[tuple[str, str]]:
+        if self.daily_spend_ceiling_usd is None:
+            return []
+        try:
+            daily_projected = self._daily_spend() + cost
+        except _LedgerError as exc:
+            return [("daily_spend_ceiling", str(exc))]
+        # Shadow estimates do not hit the daily ledger, but a projected breach still blocks.
+        if daily_projected > self.daily_spend_ceiling_usd + _EPSILON:
+            return [
+                (
+                    "daily_spend_ceiling",
+                    f"daily spend ceiling exceeded: projected ${daily_projected:.4f} "
+                    f"> ceiling ${self.daily_spend_ceiling_usd:.4f}",
                 )
-        return found
+            ]
+        return []
+
+    def _spend_violations(self, cost: float) -> list[tuple[str, str]]:
+        return self._run_violation(cost) + self._daily_violation(cost)
 
     def evaluate(
         self,
@@ -341,16 +547,8 @@ class PolicyEngine:
             run_id=run_id,
         )
 
-    def _evaluate_named(
-        self,
-        *,
-        tool: str,
-        tool_mode: str,
-        named: dict[str, Any],
-        cost_usd: float,
-        harness_mode: str,
-        run_id: str | None,
-        safe: dict[str, Any] | None = None,
+    def _check_rules(
+        self, tool: str, named: dict[str, Any], cost_usd: float, safe: dict[str, Any] | None
     ) -> PolicyDecision:
         reasons: list[str] = []
         rules: list[str] = []
@@ -365,8 +563,9 @@ class PolicyEngine:
 
         with self._lock:
             # Count this attempt before deciding, so a loop cannot slip past the cap.
-            calls = self._calls[tool] = self._calls.get(tool, 0) + 1
-            repeats = self._identical[fp] = self._identical.get(fp, 0) + 1
+            state = self._state
+            calls = state.calls[tool] = state.calls.get(tool, 0) + 1
+            repeats = state.identical[fp] = state.identical.get(fp, 0) + 1
             spend = self._spend_violations(cost)
 
         max_calls = tp.max_calls if tp.max_calls is not None else self.max_calls_per_tool
@@ -393,27 +592,29 @@ class PolicyEngine:
         allow = tp.allow_args if tp.allow_args is not None else self.allow_args
         deny = tp.deny_args if tp.deny_args is not None else self.deny_args
         for key, allowed_values in (allow or {}).items():
-            if key in named:
-                try:
-                    ok = bool(named[key] in allowed_values)
-                except Exception:
-                    ok = False
-                if not ok:
-                    reasons.append(f"argument {key!r}={safe.get(key)!r} is not in the allowlist")
-                    rules.append("allowlist")
-        for key, denied_values in (deny or {}).items():
-            if key in named:
-                try:
-                    hit = bool(named[key] in denied_values)
-                except Exception:
-                    hit = True
-                if hit:
-                    reasons.append(f"argument {key!r}={safe.get(key)!r} is denylisted")
-                    rules.append("denylist")
+            if key not in named:
+                reasons.append(f"argument {key!r} required by the allowlist is missing")
+                rules.append("allowlist")
+                continue
+            try:
+                ok = _contains(allowed_values, named[key])
+            except Exception:
+                ok = False
+            if not ok:
+                reasons.append(f"argument {key!r}={safe.get(key)!r} is not in the allowlist")
+                rules.append("allowlist")
+        if deny:
+            try:
+                hits = dict(_find_denied(named, deny))
+            except Exception:
+                hits = {key: safe.get(key) for key in deny}
+            for key, value in hits.items():
+                reasons.append(f"argument {key!r}={json_safe(value)!r} is denylisted")
+                rules.append("denylist")
 
         block_pii = self.block_pii if tp.block_pii is None else tp.block_pii
         if block_pii:
-            label = find_pii(safe)
+            label = find_sensitive(safe)
             if label is not None:
                 reasons.append(f"argument contains blocked {label} pattern")
                 rules.append("pii")
@@ -425,47 +626,118 @@ class PolicyEngine:
                     reasons.append(f"argument matches blocked pattern {name!r}")
                     rules.append("blocked_pattern")
                     break
+        return PolicyDecision(allowed=not reasons, reasons=reasons, rules=rules)
 
-        for validator in [*self.validators, *tp.validators]:
+    def _validators_for(self, tool: str) -> list[Callable[..., Any]]:
+        return [*self.validators, *self._tool_policy(tool).validators]
+
+    def _approval_event(
+        self,
+        decision: PolicyDecision,
+        tool: str,
+        tool_mode: str,
+        named: dict[str, Any],
+        cost_usd: float,
+        harness_mode: str,
+        run_id: str | None,
+    ) -> dict[str, Any] | None:
+        if (
+            tool_mode != "write"
+            or self.on_write_attempt is None
+            or decision.reasons
+            or harness_mode == "live"
+        ):
+            return None
+        return {
+            "tool": tool,
+            "tool_mode": tool_mode,
+            "harness_mode": harness_mode,
+            "arguments": dict(named),
+            "cost_usd": cost_usd,
+            "run_id": run_id,
+        }
+
+    def _evaluate_named(
+        self,
+        *,
+        tool: str,
+        tool_mode: str,
+        named: dict[str, Any],
+        cost_usd: float,
+        harness_mode: str,
+        run_id: str | None,
+        safe: dict[str, Any] | None = None,
+    ) -> PolicyDecision:
+        decision = self._check_rules(tool, named, cost_usd, safe)
+        for validator in self._validators_for(tool):
             vname = getattr(validator, "__name__", "validator")
             try:
                 result = validator(tool, dict(named))
             except Exception as exc:
-                reasons.append(f"custom validator {vname} failed: {type(exc).__name__}")
-                rules.append("validator")
+                decision.reasons.append(f"custom validator {vname} failed: {type(exc).__name__}")
+                decision.rules.append("validator")
                 continue
-            _reject_awaitable(result, "policy validators must be synchronous")
-            if result is False:
-                reasons.append(f"custom validator {vname} rejected the call")
-                rules.append("validator")
-            elif isinstance(result, str) and result:
-                reasons.append(result)
-                rules.append("validator")
+            _reject_awaitable(
+                result,
+                "policy validators must be synchronous for sync tools; "
+                "async validators are supported only on async tools",
+            )
+            _validator_verdict(vname, result, decision)
 
-        if tool_mode == "write" and self.on_write_attempt is not None and not reasons:
-            event = {
-                "tool": tool,
-                "tool_mode": tool_mode,
-                "harness_mode": harness_mode,
-                "arguments": dict(named),
-                "cost_usd": cost_usd,
-                "run_id": run_id,
-            }
+        event = self._approval_event(
+            decision, tool, tool_mode, named, cost_usd, harness_mode, run_id
+        )
+        if event is not None and self.on_write_attempt is not None:
             try:
                 verdict = self.on_write_attempt(event)
             except Exception as exc:
-                reasons.append(f"approval hook failed: {type(exc).__name__}")
-                rules.append("approval")
+                decision.reasons.append(f"approval hook failed: {type(exc).__name__}")
+                decision.rules.append("approval")
             else:
                 _reject_awaitable(
                     verdict,
-                    "on_write_attempt must be synchronous; wrap async approval outside the hook",
+                    "on_write_attempt must be synchronous for sync tools; "
+                    "async approval hooks are supported only on async tools",
                 )
-                if verdict is False:
-                    reasons.append("approval hook denied the write")
-                    rules.append("approval")
+                _approval_verdict(verdict, decision)
+        decision.allowed = not decision.reasons
+        return decision
 
-        return PolicyDecision(allowed=not reasons, reasons=reasons, rules=rules)
+    async def _evaluate_named_async(
+        self,
+        *,
+        tool: str,
+        tool_mode: str,
+        named: dict[str, Any],
+        cost_usd: float,
+        harness_mode: str,
+        run_id: str | None,
+        safe: dict[str, Any] | None = None,
+    ) -> PolicyDecision:
+        decision = await asyncio.to_thread(self._check_rules, tool, named, cost_usd, safe)
+        for validator in self._validators_for(tool):
+            vname = getattr(validator, "__name__", "validator")
+            try:
+                result = await _call_hook(validator, tool, dict(named))
+            except Exception as exc:
+                decision.reasons.append(f"custom validator {vname} failed: {type(exc).__name__}")
+                decision.rules.append("validator")
+                continue
+            _validator_verdict(vname, result, decision)
+
+        event = self._approval_event(
+            decision, tool, tool_mode, named, cost_usd, harness_mode, run_id
+        )
+        if event is not None and self.on_write_attempt is not None:
+            try:
+                verdict = await _call_hook(self.on_write_attempt, event)
+            except Exception as exc:
+                decision.reasons.append(f"approval hook failed: {type(exc).__name__}")
+                decision.rules.append("approval")
+            else:
+                _approval_verdict(verdict, decision)
+        decision.allowed = not decision.reasons
+        return decision
 
     def _reserve(
         self, decision: PolicyDecision, cost_usd: float, *, counts_toward_daily: bool
@@ -475,22 +747,40 @@ class PolicyEngine:
             return decision
         cost = float(cost_usd or 0.0)
         with self._lock:
-            guard: contextlib.AbstractContextManager[None] = (
-                self._ledger_guard() if counts_toward_daily and cost else contextlib.nullcontext()
-            )
-            with guard:
-                spend = self._spend_violations(cost)
-                if spend:
-                    return PolicyDecision(
-                        allowed=False,
-                        reasons=[reason for _, reason in spend],
-                        rules=[rule for rule, _ in spend],
-                    )
+            state = self._state
+            spend = self._run_violation(cost)
+            charge = counts_toward_daily and cost > 0
+            if spend or not charge:
+                spend += self._daily_violation(cost)
+            if not spend and charge:
                 try:
-                    self.record_spend(cost, counts_toward_daily=counts_toward_daily)
+                    if not self._charge_daily(cost, self.daily_spend_ceiling_usd):
+                        spend = self._daily_violation(cost) or [
+                            ("daily_spend_ceiling", "daily spend ceiling exceeded")
+                        ]
                 except _LedgerError as exc:
-                    return PolicyDecision(allowed=False, reasons=[str(exc)], rules=["daily_ledger"])
+                    rule = (
+                        "daily_spend_ceiling"
+                        if self.daily_spend_ceiling_usd is not None
+                        else "daily_ledger"
+                    )
+                    return PolicyDecision(allowed=False, reasons=[str(exc)], rules=[rule])
+            if spend:
+                return PolicyDecision(
+                    allowed=False,
+                    reasons=[reason for _, reason in spend],
+                    rules=[rule for rule, _ in spend],
+                )
+            state.run_spend_usd += cost
         return decision
+
+
+async def _call_hook(hook: Callable[..., Any], *args: Any) -> Any:
+    """Run a sync or async validator or approval hook."""
+    result = hook(*args)
+    if inspect.isawaitable(result):
+        return await result
+    return result
 
 
 class Policy(PolicyEngine):

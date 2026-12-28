@@ -186,7 +186,7 @@ def test_malformed_input_is_survivable(paths: Paths, server: list[str]) -> None:
         b"\n{broken\n"
         b"garbage\n"
         b"\xff\n"
-        + encode([req(1, "ping")], req([1], "tools/call", name="get_x"), req(2, "tools/call"))
+        + encode([], req([1], "tools/call", name="get_x"), req(2, "tools/call"))
         + encode(req(3, "tools/call", name="get_x", arguments=[1]), req(4, "ping"))
     )
     replies = drive(make_proxy(paths, server), data)
@@ -216,7 +216,7 @@ def test_kill_switch_during_policy(paths: Paths, server: list[str]) -> None:
         return True
 
     proxy = make_proxy(
-        paths, server, mode="live", kill_switch=ks, policy=PolicyEngine(on_write_attempt=hook)
+        paths, server, mode="enforce", kill_switch=ks, policy=PolicyEngine(on_write_attempt=hook)
     )
     replies = drive(proxy, encode(call(1, "refund_order")))
     assert "late" in replies[0]["error"]["message"]

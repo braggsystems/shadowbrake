@@ -129,7 +129,7 @@
 
   <main>
     <section class="hero">
-      <div class="eyebrow">Open source · v0.2.0 · Python 3.10+ · zero runtime dependencies</div>
+      <div class="eyebrow">Open source · v0.3.0 · Python 3.10+ · zero runtime dependencies</div>
       <h1>Let the agent read.<br />Hold the write.</h1>
       <p class="lede">Shadowbrake runs operational AI agents in shadow mode. Reads execute. Writes are intercepted before they refund, email, or update production. Deterministic policies cap retries and spend. A kill switch stops the next write.</p>
       <div class="actions">
@@ -144,9 +144,10 @@
     <section class="grid">
       <div class="card">
         <div style="display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap;">
-          <h2>Shadow mode vs live</h2>
+          <h2>Shadow → enforce → live</h2>
           <div class="toggle" role="group" aria-label="Mode">
             <button type="button" id="mode-shadow" class="on">Shadow</button>
+            <button type="button" id="mode-enforce">Enforce</button>
             <button type="button" id="mode-live">Live</button>
           </div>
         </div>
@@ -171,15 +172,30 @@
     <section class="features">
       <div class="card">
         <h3>Write interception</h3>
-        <p>Mark tools as read or write. In shadow mode, writes return a dry-run result and a diff preview instead of mutating state.</p>
+        <p>Tools are treated as writes unless you mark them read. In shadow mode, writes return a dry-run result and a diff preview instead of mutating state.</p>
       </div>
       <div class="card">
         <h3>Deterministic policies</h3>
-        <p>Cap calls, catch identical retry loops, enforce per-run and daily spend ceilings, and block risky arguments or secrets.</p>
+        <p>Cap calls, catch identical retry loops, enforce spend ceilings on the real dollar amount of each call, and block risky nested arguments or secrets.</p>
       </div>
       <div class="card">
         <h3>Tamper-evident audit</h3>
         <p>Append-only JSONL with a SHA-256 hash chain, secrets redacted by default, plus a burn-in report in text, JSON, or Markdown.</p>
+      </div>
+    </section>
+
+    <section class="features">
+      <div class="card">
+        <h3>1. Shadow</h3>
+        <p>Burn in the agent. Reads run under policy, writes are intercepted, and every call is logged.</p>
+      </div>
+      <div class="card">
+        <h3>2. Enforce</h3>
+        <p>Gated production. A write runs only after policy checks pass and your approval hook says yes.</p>
+      </div>
+      <div class="card">
+        <h3>3. Live</h3>
+        <p>Autonomous writes. Approval prompts are skipped; the kill switch, spend caps, retry limits, guards, and audit stay on.</p>
       </div>
     </section>
 
@@ -189,7 +205,7 @@
 
 harness = Harness(
     mode="shadow",
-    policy=PolicyEngine(max_identical_repeats=2, spend_ceiling_usd=1.00),
+    policy=PolicyEngine(max_identical_repeats=2, spend_ceiling_usd=100.00),
 )
 
 @harness.tool(mode="read")
@@ -198,11 +214,15 @@ def lookup_order(order_id: str) -&gt; dict:
 
 @harness.tool(
     mode="write",
-    cost_usd=0.20,
+    cost_usd=lambda order_id, amount_usd: amount_usd,
     shadow_result=lambda order_id, amount_usd: {"refunded": True, "order_id": order_id},
 )
 def issue_refund(order_id: str, amount_usd: float) -&gt; dict:
-    return payments.refund(order_id, amount_usd)</pre>
+    return payments.refund(order_id, amount_usd)
+
+with harness.run():  # isolated limits for this request
+    issue_refund("ord_1042", 48.00)</pre>
+      <p class="lede" style="font-size:15px;">State lives in local files by default. For multiple replicas, plug your own Redis, Postgres, or OpenTelemetry storage into the backend protocols.</p>
       <p class="lede" style="font-size:15px;">MCP servers can be wrapped without changing the agent: <code>shadowbrake mcp-wrap --policy policy.json -- python server.py</code></p>
       <p class="lede" style="font-size:15px;">Check readiness before going live: <code>shadowbrake report .shadowbrake/audit.jsonl --format markdown</code></p>
     </section>
@@ -218,6 +238,7 @@ def issue_refund(order_id: str, amount_usd: float) -&gt; dict:
     const preview = document.getElementById("preview");
     const modeCopy = document.getElementById("mode-copy");
     const shadowBtn = document.getElementById("mode-shadow");
+    const enforceBtn = document.getElementById("mode-enforce");
     const liveBtn = document.getElementById("mode-live");
     let mode = "shadow";
     let killed = false;
@@ -227,19 +248,22 @@ def issue_refund(order_id: str, amount_usd: float) -&gt; dict:
     }
 
     function renderPreview() {
-      const writeStatus = mode === "shadow" ? "INTERCEPTED" : "EXECUTED";
-      const writeCls = mode === "shadow" ? "held" : "ok";
-      const writeText = mode === "shadow"
-        ? "issue_refund(ord_1042, 48.00) — diff preview, applied: false"
-        : "issue_refund(ord_1042, 48.00) — payment API called";
+      const views = {
+        shadow: ["INTERCEPTED", "held", "issue_refund(ord_1042, 48.00) — diff preview, applied: false",
+          "Writes are intercepted. The refund never reaches the payment API."],
+        enforce: ["APPROVED", "ok", "issue_refund(ord_1042, 48.00) — policy passed, approval granted",
+          "Enforce runs a write only after policy checks and your approval hook."],
+        live: ["EXECUTED", "ok", "issue_refund(ord_1042, 48.00) — payment API called",
+          "Live skips approval prompts. Policies, the kill switch, and audit logging stay on."]
+      };
+      const [writeStatus, writeCls, writeText, copy] = views[mode];
       preview.innerHTML =
         row("read", "lookup_order(ord_1042)", "EXECUTED", "ok") +
         row("write", writeText, writeStatus, writeCls) +
         row("write", "issue_refund(ord_1042, 48.00) duplicate", mode === "shadow" ? "RETRY CAP" : "POLICY CHECK", "stop");
-      modeCopy.textContent = mode === "shadow"
-        ? "Writes are intercepted. The refund never reaches the payment API."
-        : "Live still checks policies and the kill switch. Allowed writes execute.";
+      modeCopy.textContent = copy;
       shadowBtn.classList.toggle("on", mode === "shadow");
+      enforceBtn.classList.toggle("on", mode === "enforce");
       liveBtn.classList.toggle("on", mode === "live");
     }
 
@@ -257,6 +281,7 @@ def issue_refund(order_id: str, amount_usd: float) -&gt; dict:
     }
 
     shadowBtn.addEventListener("click", () => { mode = "shadow"; renderPreview(); });
+    enforceBtn.addEventListener("click", () => { mode = "enforce"; renderPreview(); });
     liveBtn.addEventListener("click", () => { mode = "live"; renderPreview(); });
     document.getElementById("kill-btn").addEventListener("click", () => { killed = true; renderKill(); });
     document.getElementById("resume-btn").addEventListener("click", () => { killed = false; renderKill(); });

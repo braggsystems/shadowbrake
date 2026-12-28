@@ -5,7 +5,7 @@ Shows:
 - reads succeeding in shadow mode
 - a refund write intercepted before it mutates state
 - a runaway duplicate refund stopped by retry-loop detection
-- a spend-cap block
+- a spend-cap block on the real refund amount
 - a kill-switch trip
 - a verified hash-chained burn-in report
 """
@@ -42,7 +42,7 @@ def main() -> None:
 
     policy = PolicyEngine(
         max_identical_repeats=2,
-        spend_ceiling_usd=1.00,
+        spend_ceiling_usd=150.00,
         daily_ledger_path=work / "daily.json",
     )
     harness = Harness(
@@ -57,7 +57,7 @@ def main() -> None:
     def lookup_order(order_id: str) -> dict[str, Any]:
         return dict(store.orders[order_id])
 
-    @harness.tool(mode="write", cost_usd=0.20)
+    @harness.tool(mode="write", cost_usd=lambda order_id, amount_usd: amount_usd)
     def issue_refund(order_id: str, amount_usd: float, reason: str) -> dict[str, Any]:
         record = {"order_id": order_id, "amount_usd": amount_usd, "reason": reason}
         store.refunds.append(record)
@@ -88,22 +88,15 @@ def main() -> None:
         print(f"   blocked: {exc}")
     print(f"   refunds in store: {store.refunds}")
 
-    print("4) Spend ceiling blocks an expensive write")
-    harness.new_run("demo-spend")
-    # Ceiling is $1.00. A $0.80 write is fine; a following $0.80 write exceeds it.
-    issue_refund("ord_1043", 10.00, "late delivery")
-    try:
-
-        @harness.tool(mode="write", cost_usd=0.80, name="issue_refund_expensive")
-        def issue_refund_expensive(order_id: str, amount_usd: float) -> dict[str, Any]:
-            store.refunds.append({"order_id": order_id, "amount_usd": amount_usd})
-            return {"refunded": True}
-
-        issue_refund_expensive("ord_1043", 80.00)
-        issue_refund_expensive("ord_1043", 90.00)
-        print("   ERROR: spend ceiling was not enforced")
-    except PolicyViolationError as exc:
-        print(f"   blocked: {exc}")
+    print("4) Spend ceiling caps the real dollars refunded")
+    with harness.run("demo-spend"):
+        # Ceiling is $150.00. cost_usd is the refund amount itself.
+        issue_refund("ord_1043", 90.00, "late delivery")
+        try:
+            issue_refund("ord_1043", 80.00, "missing item")
+            print("   ERROR: spend ceiling was not enforced")
+        except PolicyViolationError as exc:
+            print(f"   blocked: {exc}")
     print(f"   refunds in store: {store.refunds}")
 
     print("5) Kill switch stops the next write")
@@ -133,7 +126,7 @@ def main() -> None:
     clean_audit = work / "clean-audit.jsonl"
     clean = Harness(
         mode="live",
-        policy=PolicyEngine(max_identical_repeats=3, spend_ceiling_usd=5.00),
+        policy=PolicyEngine(max_identical_repeats=3, spend_ceiling_usd=100.00),
         audit_path=clean_audit,
         kill_switch_path=work / "clean-killswitch",
         run_id="demo-clean",
@@ -145,7 +138,7 @@ def main() -> None:
 
     @clean.tool(
         mode="write",
-        cost_usd=0.20,
+        cost_usd=lambda order_id, amount_usd: amount_usd,
         shadow_result=lambda order_id, amount_usd: {
             "refunded": True,
             "refund_id": f"re_shadow_{order_id}",

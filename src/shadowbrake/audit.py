@@ -7,14 +7,16 @@ import hashlib
 import json
 import math
 import os
-from collections.abc import Iterator
+import threading
+from collections.abc import Iterable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import IO, Any
 
 from ._io import file_lock, path_lock
 from ._serialize import json_safe
-from .errors import AuditLogError
+from .backends import AuditSink, FileAuditSink
+from .errors import AuditLogError, ConfigurationError
 
 __all__ = [
     "GENESIS",
@@ -129,12 +131,30 @@ def _parse_tail(tail: bytes, path: Path) -> tuple[str, int]:
 class AuditLog:
     """Thread- and process-safe append-only JSONL log.
 
-    Each record links to the previous record's hash.
+    Each record links to the previous record's hash. Pass sink= to send
+    records to a custom AuditSink instead of a local file. Records sent to a
+    custom sink are hash-chained within this process.
     """
 
-    def __init__(self, path: str | os.PathLike[str]) -> None:
-        self.path = Path(path)
-        self._lock = path_lock(self.path)
+    def __init__(
+        self, path: str | os.PathLike[str] | None = None, *, sink: AuditSink | None = None
+    ) -> None:
+        if (path is None) == (sink is None):
+            raise ConfigurationError("AuditLog needs exactly one of path or sink")
+        if sink is not None and not isinstance(sink, AuditSink):
+            raise ConfigurationError("sink must implement AuditSink")
+        self.sink = sink
+        if isinstance(sink, FileAuditSink):
+            path, sink = sink.path, None
+        self._custom = sink
+        self._prev = GENESIS
+        self._seq = 0
+        if path is None:
+            self.path = Path()
+            self._lock = threading.RLock()
+        else:
+            self.path = Path(path)
+            self._lock = path_lock(self.path)
 
     def append(self, event: dict[str, Any]) -> dict[str, Any]:
         """Append event to the log and return the stored record."""
@@ -142,6 +162,21 @@ class AuditLog:
         if not isinstance(record, dict):
             raise AuditLogError("audit event must be a mapping")
         record.pop("hash", None)
+        if self._custom is not None:
+            with self._lock:
+                record["seq"] = self._seq + 1
+                record.setdefault("ts", datetime.now(timezone.utc).isoformat())
+                record["prev_hash"] = self._prev
+                record["hash"] = hash_record(self._prev, record)
+                try:
+                    self._custom.append(record)
+                except AuditLogError:
+                    raise
+                except Exception as exc:
+                    raise AuditLogError(f"audit sink failed: {exc}") from exc
+                self._seq += 1
+                self._prev = record["hash"]
+                return record
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fd = os.open(
@@ -170,6 +205,14 @@ class AuditLog:
 
     def check_writable(self) -> None:
         """Raise AuditLogError if the log cannot currently be appended to."""
+        if self._custom is not None:
+            try:
+                self._custom.check_writable()
+            except AuditLogError:
+                raise
+            except Exception as exc:
+                raise AuditLogError(f"audit sink unavailable: {exc}") from exc
+            return
         if not self.path.exists():
             return
         with self._lock:
@@ -183,11 +226,15 @@ class AuditLog:
             _parse_tail(tail, self.path)
 
     def __iter__(self) -> Iterator[dict[str, Any]]:
+        if self._custom is not None:
+            if isinstance(self._custom, Iterable):
+                return iter(self._custom)
+            raise AuditLogError("custom audit sink cannot be read back")
         return iter_records(self.path)
 
     def read(self) -> list[dict[str, Any]]:
         """Return every record in the log. Iterate the log to stream large files."""
-        return list(iter_records(self.path))
+        return list(self)
 
 
 class _Chain:

@@ -287,7 +287,7 @@ def test_nested_and_reentrant_tools(paths: Paths) -> None:
         daily_spend_ceiling_usd=10,
         daily_ledger_path=paths.daily,
     )
-    h = paths.harness(mode="live", policy=engine)
+    h = paths.harness(mode="enforce", policy=engine)
     holder.append(h)
     inner = h.tool(mode="write", cost_usd=0.1, name="inner")(lambda n: n)
     outer = h.tool(mode="write", cost_usd=0.1, name="outer")(lambda n: inner(n) + 1)
@@ -440,7 +440,7 @@ def test_async_generators(paths: Paths) -> None:
 def test_cancellation_is_audited(paths: Paths) -> None:
     h = paths.harness()
 
-    @h.tool()
+    @h.tool(mode="read")
     async def slow() -> None:
         await asyncio.sleep(10)
 
@@ -524,7 +524,7 @@ def test_policy_subclass_override(paths: Paths) -> None:
 
     h = paths.harness(policy=Strict())
     with pytest.raises(PolicyViolationError, match="no"):
-        h.tool()(lambda: 1)()
+        h.tool(mode="read")(lambda: 1)()
 
 
 @pytest.mark.parametrize("value", ["0", "false", "no", "off", "", "   ", " FALSE "])
