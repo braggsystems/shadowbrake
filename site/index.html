@@ -129,12 +129,12 @@
 
   <main>
     <section class="hero">
-      <div class="eyebrow">Open source · Python · zero runtime dependencies</div>
+      <div class="eyebrow">Open source · v0.2.0 · Python 3.10+ · zero runtime dependencies</div>
       <h1>Let the agent read.<br />Hold the write.</h1>
       <p class="lede">Shadowbrake runs operational AI agents in shadow mode. Reads execute. Writes are intercepted before they refund, email, or update production. Deterministic policies cap retries and spend. A kill switch stops the next write.</p>
       <div class="actions">
         <div class="install">
-          <code id="install-cmd">pip install git+https://github.com/braggsystems/shadowbrake</code>
+          <code id="install-cmd">pip install git+https://github.com/braggsystems/shadowbrake.git</code>
           <button class="primary" id="copy-btn" type="button">Copy</button>
         </div>
         <a class="btn" href="https://github.com/braggsystems/shadowbrake">github.com/braggsystems/shadowbrake</a>
@@ -179,7 +179,7 @@
       </div>
       <div class="card">
         <h3>Tamper-evident audit</h3>
-        <p>Append-only JSONL with a SHA-256 hash chain, plus a burn-in report that says whether shadow mode held.</p>
+        <p>Append-only JSONL with a SHA-256 hash chain, secrets redacted by default, plus a burn-in report in text, JSON, or Markdown.</p>
       </div>
     </section>
 
@@ -196,10 +196,15 @@ harness = Harness(
 def lookup_order(order_id: str) -&gt; dict:
     return orders[order_id]
 
-@harness.tool(mode="write", cost_usd=0.20)
+@harness.tool(
+    mode="write",
+    cost_usd=0.20,
+    shadow_result=lambda order_id, amount_usd: {"refunded": True, "order_id": order_id},
+)
 def issue_refund(order_id: str, amount_usd: float) -&gt; dict:
     return payments.refund(order_id, amount_usd)</pre>
-      <p class="lede" style="font-size:15px;">MCP servers can be wrapped without changing the agent: <code>shadowbrake mcp-wrap --write-tools refund_order -- python server.py</code></p>
+      <p class="lede" style="font-size:15px;">MCP servers can be wrapped without changing the agent: <code>shadowbrake mcp-wrap --policy policy.json -- python server.py</code></p>
+      <p class="lede" style="font-size:15px;">Check readiness before going live: <code>shadowbrake report .shadowbrake/audit.jsonl --format markdown</code></p>
     </section>
   </main>
 

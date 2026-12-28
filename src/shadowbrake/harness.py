@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import copy
 import functools
 import inspect
 import sys
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Literal, ParamSpec, Protocol, TypeVar, cast
+from typing import Any, Literal, ParamSpec, Protocol, TypeVar, cast, overload
 
 from .audit import AuditLog, json_safe
 from .errors import ConfigurationError, KillSwitchActiveError, PolicyViolationError
@@ -17,11 +20,12 @@ from .killswitch import KillSwitch
 from .policy import (
     PolicyDecision,
     PolicyEngine,
-    _bound_arguments,
+    _bind,
     _check_limit,
-    _redact,
     _reject_awaitable,
+    _signature,
 )
+from .redaction import redact
 
 __all__ = ["Harness", "HarnessMode", "ShadowResult", "ToolKind"]
 
@@ -34,11 +38,17 @@ R = TypeVar("R")
 _VALID_MODES = frozenset({"shadow", "enforce", "live"})
 _VALID_KINDS = frozenset({"read", "write"})
 _THIS_FILE = __file__
+_UNSET: Any = object()
 
 
 class ToolDecorator(Protocol):
     """Decorator that preserves the wrapped tool's signature."""
 
+    @overload
+    def __call__(self, fn: classmethod[Any, P, R], /) -> classmethod[Any, P, R]: ...
+    @overload
+    def __call__(self, fn: staticmethod[P, R], /) -> staticmethod[P, R]: ...
+    @overload
     def __call__(self, fn: Callable[P, R], /) -> Callable[P, R]: ...
 
 
@@ -66,7 +76,8 @@ class _ToolSpec:
     name: str
     kind: ToolKind
     cost_usd: float
-    dry_run_return: Any
+    shadow_result: Any
+    signature: inspect.Signature | None
 
 
 @dataclass
@@ -77,6 +88,7 @@ class _Call:
     named: dict[str, Any]
     caller: dict[str, Any]
     decision: PolicyDecision | None = None
+    logged: dict[str, Any] | None = None
 
 
 def _caller_metadata() -> dict[str, Any]:
@@ -96,16 +108,35 @@ def _caller_metadata() -> dict[str, Any]:
         del frame
 
 
-def _named_args(
-    fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]
-) -> dict[str, Any]:
-    named: dict[str, Any] = json_safe(_bound_arguments(fn, args, kwargs))
-    return named
-
-
 def _validate_mode(mode: str) -> None:
-    if mode not in _VALID_MODES:
+    if not isinstance(mode, str) or mode not in _VALID_MODES:
         raise ConfigurationError(f"mode must be one of {sorted(_VALID_MODES)}, got {mode!r}")
+
+
+def _unwrap(fn: Any) -> Any:
+    while isinstance(fn, functools.partial):
+        fn = fn.func
+    return fn
+
+
+def _callable_name(fn: Any) -> str:
+    target = _unwrap(fn)
+    name = getattr(target, "__name__", None)
+    return name if isinstance(name, str) and name else type(target).__name__
+
+
+def _call_target(fn: Any) -> Any:
+    target = _unwrap(fn)
+    if inspect.isroutine(target) or isinstance(target, type):
+        return target
+    return type(target).__call__
+
+
+def _copy_static(value: Any) -> Any:
+    try:
+        return copy.deepcopy(value)
+    except Exception:
+        return value
 
 
 class Harness:
@@ -128,6 +159,7 @@ class Harness:
         block_reads_on_kill: bool = False,
         run_id: str | None = None,
         kill_switch: KillSwitch | None = None,
+        redact_audit: bool | None = None,
     ) -> None:
         _validate_mode(mode)
         self.mode: HarnessMode = mode
@@ -143,8 +175,12 @@ class Harness:
                 else self.audit_path.parent / "killswitch"
             )
             self.kill_switch = KillSwitch(path)
-        self.block_reads_on_kill = block_reads_on_kill
+        self.block_reads_on_kill = block_reads_on_kill or self.policy.block_reads_on_kill
+        self.redact_audit = self.policy.redact_audit if redact_audit is None else redact_audit
         self.run_id = run_id or uuid.uuid4().hex[:12]
+        self._override: contextvars.ContextVar[HarnessMode | None] = contextvars.ContextVar(
+            f"shadowbrake_mode_{id(self):x}", default=None
+        )
 
     def new_run(self, run_id: str | None = None) -> str:
         """Start a new run and reset per-run policy counters."""
@@ -156,6 +192,30 @@ class Harness:
         _validate_mode(mode)
         self.mode = mode
 
+    @property
+    def effective_mode(self) -> HarnessMode:
+        """The mode in force for the current thread or asyncio task."""
+        override = self._override.get()
+        return override if override is not None else self.mode
+
+    @contextlib.contextmanager
+    def mode_override(self, mode: HarnessMode) -> Iterator[Harness]:
+        """Temporarily use mode inside the current context only.
+
+        Backed by a ContextVar, so other threads and concurrent asyncio tasks
+        keep their own mode. Nested overrides restore the outer one on exit.
+        """
+        _validate_mode(mode)
+        token = self._override.set(mode)
+        try:
+            yield self
+        finally:
+            self._override.reset(token)
+
+    def shadow_mode(self) -> contextlib.AbstractContextManager[Harness]:
+        """Shorthand for mode_override("shadow")."""
+        return self.mode_override("shadow")
+
     def kill(self, reason: str = "manual", *, persist: bool = True) -> None:
         """Trip the kill switch and record the event."""
         self.kill_switch.trip(reason, persist=persist)
@@ -163,7 +223,7 @@ class Harness:
             {
                 "run_id": self.run_id,
                 "event": "kill_switch",
-                "harness_mode": self.mode,
+                "harness_mode": self.effective_mode,
                 "outcome": "kill_tripped",
                 "reason": reason,
             }
@@ -176,7 +236,7 @@ class Harness:
             {
                 "run_id": self.run_id,
                 "event": "kill_switch",
-                "harness_mode": self.mode,
+                "harness_mode": self.effective_mode,
                 "outcome": "kill_resumed",
             }
         )
@@ -186,47 +246,76 @@ class Harness:
         mode: ToolKind = "read",
         *,
         cost_usd: float = 0.0,
+        shadow_result: Any = _UNSET,
         dry_run_return: Any = None,
         name: str | None = None,
     ) -> ToolDecorator:
         """Decorate a sync or async function as a guarded tool.
 
         The wrapper keeps the original signature. In shadow mode a write tool
-        returns a ShadowResult (or dry_run_return) instead of running.
+        returns a ShadowResult instead of running. Pass shadow_result to return
+        a realistic stub instead: a static value (deep-copied per call) or a
+        callable invoked with the tool's arguments. dry_run_return is a
+        deprecated alias for shadow_result.
         """
-        if mode not in _VALID_KINDS:
+        if not isinstance(mode, str) or mode not in _VALID_KINDS:
             raise ConfigurationError(f"tool mode must be 'read' or 'write', got {mode!r}")
         _check_limit("cost_usd", cost_usd)
         cost = float(cost_usd or 0.0)
+        if shadow_result is not _UNSET and dry_run_return is not None:
+            raise ConfigurationError("pass only one of shadow_result and dry_run_return")
+        stub = shadow_result
+        if stub is _UNSET and dry_run_return is not None:
+            stub = dry_run_return
 
-        def decorator(fn: Callable[P, R], /) -> Callable[P, R]:
+        def decorator(fn: Any, /) -> Any:
+            if isinstance(fn, (classmethod, staticmethod)):
+                return type(fn)(decorator(fn.__func__))
             if not callable(fn):
                 raise ConfigurationError("tool() can only decorate callables")
             spec = _ToolSpec(
-                name=name or getattr(fn, "__name__", type(fn).__name__),
+                name=name or _callable_name(fn),
                 kind=mode,
                 cost_usd=cost,
-                dry_run_return=dry_run_return,
+                shadow_result=stub,
+                signature=_signature(fn),
             )
+            target = _call_target(fn)
             wrapper: Callable[..., Any]
-            if inspect.iscoroutinefunction(fn):
+            if inspect.isasyncgenfunction(target):
 
-                @functools.wraps(fn)
+                async def async_gen_wrapper(*args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+                    stream = self._invoke_async_gen(fn, spec, args, kwargs)
+                    try:
+                        async for item in stream:
+                            yield item
+                    finally:
+                        await stream.aclose()
+
+                wrapper = async_gen_wrapper
+            elif inspect.iscoroutinefunction(target):
+
                 async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
                     return await self._invoke_async(fn, spec, args, kwargs)
 
                 wrapper = async_wrapper
+            elif inspect.isgeneratorfunction(target):
+
+                def gen_wrapper(*args: Any, **kwargs: Any) -> Iterator[Any]:
+                    yield from self._invoke_gen(fn, spec, args, kwargs)
+
+                wrapper = gen_wrapper
             else:
 
-                @functools.wraps(fn)
                 def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
                     return self._invoke_sync(fn, spec, args, kwargs)
 
                 wrapper = sync_wrapper
+            functools.update_wrapper(wrapper, fn)
             wrapper.__dict__["_shadowbrake"] = {"tool": spec.name, "mode": spec.kind}
-            return cast(Callable[P, R], wrapper)
+            return wrapper
 
-        return decorator
+        return cast(ToolDecorator, decorator)
 
     def _diff_preview(self, tool_name: str, named: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -241,9 +330,15 @@ class Harness:
         call: _Call,
         outcome: str,
         *,
-        diff_preview: dict[str, Any] | None = None,
+        preview: bool = False,
         error: str | None = None,
     ) -> dict[str, Any]:
+        policy = call.decision.to_dict() if call.decision else None
+        scrub = self.redact_audit or (call.decision is not None and "pii" in call.decision.rules)
+        if call.logged is None:
+            call.logged = redact(call.named) if scrub else call.named
+        if scrub and policy is not None:
+            policy["reasons"] = redact(policy["reasons"])
         return self.audit.append(
             {
                 "run_id": call.run_id,
@@ -251,15 +346,21 @@ class Harness:
                 "tool": call.spec.name,
                 "tool_mode": call.spec.kind,
                 "harness_mode": call.mode,
-                "arguments": call.named,
+                "arguments": call.logged,
                 "caller": call.caller,
-                "policy": call.decision.to_dict() if call.decision else None,
+                "policy": policy,
                 "outcome": outcome,
                 "cost_usd": call.spec.cost_usd,
-                "diff_preview": diff_preview,
+                "diff_preview": self._diff_preview(call.spec.name, call.logged)
+                if preview
+                else None,
                 "error": error,
             }
         )
+
+    def _log_failure(self, call: _Call, exc: BaseException) -> None:
+        with contextlib.suppress(Exception):
+            self._log(call, "error", error=type(exc).__name__)
 
     def _enforce_kill(self, call: _Call) -> None:
         if call.spec.kind != "write" and not self.block_reads_on_kill:
@@ -275,29 +376,51 @@ class Harness:
             source=info.get("source"),
         )
 
+    def _evaluate(
+        self,
+        fn: Callable[..., Any],
+        call: _Call,
+        raw: dict[str, Any],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> PolicyDecision:
+        spec = call.spec
+        if type(self.policy).evaluate is not PolicyEngine.evaluate:
+            return self.policy.evaluate(
+                tool=spec.name,
+                tool_mode=spec.kind,
+                args=args,
+                kwargs=kwargs,
+                cost_usd=spec.cost_usd,
+                fn=fn,
+                harness_mode=call.mode,
+                run_id=call.run_id,
+            )
+        return self.policy._evaluate_named(
+            tool=spec.name,
+            tool_mode=spec.kind,
+            named=raw,
+            cost_usd=spec.cost_usd,
+            harness_mode=call.mode,
+            run_id=call.run_id,
+            safe=call.named,
+        )
+
     def _prepare(
         self, fn: Callable[..., Any], spec: _ToolSpec, args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> _Call:
-        mode = self.mode
+        mode = self.effective_mode
         _validate_mode(mode)
+        raw = _bind(spec.signature, args, kwargs)
         call = _Call(
             spec=spec,
             mode=mode,
             run_id=self.run_id,
-            named=_named_args(fn, args, kwargs),
+            named=json_safe(raw),
             caller=_caller_metadata(),
         )
         self._enforce_kill(call)
-        decision = self.policy.evaluate(
-            tool=spec.name,
-            tool_mode=spec.kind,
-            args=args,
-            kwargs=kwargs,
-            cost_usd=spec.cost_usd,
-            fn=fn,
-            harness_mode=mode,
-            run_id=call.run_id,
-        )
+        decision = self._evaluate(fn, call, raw, args, kwargs)
         call.decision = decision
         if decision.allowed:
             # The kill switch may have tripped while a validator or approval hook ran.
@@ -308,19 +431,10 @@ class Harness:
             )
             call.decision = decision
         if not decision.allowed:
-            if "pii" in decision.rules:
-                call.named = _redact(call.named)
-                call.decision = PolicyDecision(
-                    allowed=False, reasons=_redact(decision.reasons), rules=decision.rules
-                )
-            self._log(
-                call,
-                "policy_blocked",
-                diff_preview=self._diff_preview(spec.name, call.named)
-                if spec.kind == "write"
-                else None,
-            )
-            reasons = call.decision.reasons if call.decision else decision.reasons
+            self._log(call, "policy_blocked", preview=spec.kind == "write")
+            reasons = list(decision.reasons)
+            if self.redact_audit or "pii" in decision.rules:
+                reasons = redact(reasons)
             raise PolicyViolationError(
                 f"Policy blocked {spec.name}: " + "; ".join(reasons),
                 tool=spec.name,
@@ -330,19 +444,20 @@ class Harness:
 
     def _shadow(self, call: _Call, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         spec = call.spec
-        preview = self._diff_preview(spec.name, call.named)
-        self._log(call, "shadow_intercepted", diff_preview=preview)
-        if spec.dry_run_return is None:
+        self._log(call, "shadow_intercepted", preview=True)
+        stub = spec.shadow_result
+        if stub is _UNSET:
+            arguments = copy.deepcopy(call.named)
             return ShadowResult(
                 tool=spec.name,
-                arguments=call.named,
-                diff_preview=preview,
+                arguments=arguments,
+                diff_preview=self._diff_preview(spec.name, copy.deepcopy(arguments)),
                 cost_usd=spec.cost_usd,
                 run_id=call.run_id,
             )
-        if callable(spec.dry_run_return):
-            return spec.dry_run_return(*args, **kwargs)
-        return spec.dry_run_return
+        if callable(stub) and not isinstance(stub, type):
+            return stub(*args, **kwargs)
+        return _copy_static(stub)
 
     def _invoke_sync(
         self, fn: Callable[..., Any], spec: _ToolSpec, args: tuple[Any, ...], kwargs: dict[str, Any]
@@ -350,12 +465,12 @@ class Harness:
         call = self._prepare(fn, spec, args, kwargs)
         if spec.kind == "write" and call.mode == "shadow":
             value = self._shadow(call, args, kwargs)
-            _reject_awaitable(value, "dry_run_return returned an awaitable from a sync tool")
+            _reject_awaitable(value, "shadow_result returned an awaitable from a sync tool")
             return value
         try:
             result = fn(*args, **kwargs)
-        except Exception as exc:
-            self._log(call, "error", error=type(exc).__name__)
+        except BaseException as exc:
+            self._log_failure(call, exc)
             raise
         self._log(call, "executed")
         return result
@@ -371,8 +486,52 @@ class Harness:
             return value
         try:
             result = await fn(*args, **kwargs)
-        except Exception as exc:
-            self._log(call, "error", error=type(exc).__name__)
+        except BaseException as exc:
+            self._log_failure(call, exc)
             raise
         self._log(call, "executed")
         return result
+
+    def _invoke_gen(
+        self, fn: Callable[..., Any], spec: _ToolSpec, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> Any:
+        call = self._prepare(fn, spec, args, kwargs)
+        if spec.kind == "write" and call.mode == "shadow":
+            value = self._shadow(call, args, kwargs)
+            _reject_awaitable(value, "shadow_result returned an awaitable from a sync tool")
+            yield value
+            return None
+        try:
+            result = yield from fn(*args, **kwargs)
+        except GeneratorExit:
+            self._log(call, "executed")
+            raise
+        except BaseException as exc:
+            self._log_failure(call, exc)
+            raise
+        self._log(call, "executed")
+        return result
+
+    async def _invoke_async_gen(
+        self, fn: Callable[..., Any], spec: _ToolSpec, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> AsyncGenerator[Any, None]:
+        call = self._prepare(fn, spec, args, kwargs)
+        if spec.kind == "write" and call.mode == "shadow":
+            value = self._shadow(call, args, kwargs)
+            if inspect.isawaitable(value):
+                value = await value
+            yield value
+            return
+        inner = fn(*args, **kwargs)
+        try:
+            async for item in inner:
+                yield item
+        except GeneratorExit:
+            self._log(call, "executed")
+            raise
+        except BaseException as exc:
+            self._log_failure(call, exc)
+            raise
+        finally:
+            await inner.aclose()
+        self._log(call, "executed")

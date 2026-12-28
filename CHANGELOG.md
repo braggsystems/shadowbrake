@@ -4,6 +4,41 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-28
+
+### Added
+
+- `shadow_result` on `@harness.tool` for static or computed stubs in shadow mode.
+- `Policy.from_json_file()`, `PolicyEngine.from_dict()`, and `shadowbrake mcp-wrap --policy` for JSON policy files.
+- `blocked_patterns` on `PolicyEngine`.
+- `shadowbrake report --format text|json|markdown` and a per-tool breakdown in burn-in reports.
+- `Harness.mode_override()`, `Harness.shadow_mode()`, and `Harness.effective_mode` for context-local modes.
+- Public `redact()` helper and streaming `iter_records()`.
+- Per-tool MCP costs and shadow results from policy files.
+
+### Changed
+
+- Audit logs redact PII and secrets on every call by default. Opt out with `redact_audit=False`.
+- Redaction covers sensitive field names, JWTs, Stripe, GitHub, Slack, and Google tokens, and full private-key blocks.
+- Card detection requires a valid Luhn checksum.
+- A corrupt daily ledger now blocks spending instead of being replaced.
+- Unrecognised `SHADOWBRAKE_KILL` values trip the kill switch.
+- A daily spend ceiling without a ledger path is tracked in memory.
+- Static shadow stubs are deep-copied per call. `dry_run_return` is a deprecated alias of `shadow_result`.
+- The MCP proxy exits with code 1 after an audit failure.
+
+### Fixed
+
+- Deterministic, cycle-safe serialization of arbitrary Python arguments for fingerprints and audit records.
+- Daily spend is serialized across processes.
+- `@classmethod`, `@staticmethod`, `functools.partial`, async callable objects, and generators work with `@harness.tool`.
+- Cancelled async calls are recorded in the audit log.
+- The MCP proxy shuts down its server on SIGTERM and exits when the server dies.
+- The MCP proxy no longer forwards calls when the audit log is already corrupt.
+- The MCP proxy enforces spend ceilings.
+- `status`, `inspect`, and `report` stream the audit log.
+- Kill-switch inspection no longer hangs on non-regular files.
+
 ## [0.1.1] - 2026-12-28
 
 ### Added
@@ -42,5 +77,6 @@ Initial release.
 - CLI: `status`, `kill`, `resume`, `inspect`, `report`, `mcp-wrap`.
 
 [Unreleased]: https://github.com/braggsystems/shadowbrake/commits/main
+[0.2.0]: https://github.com/braggsystems/shadowbrake/commits/main
 [0.1.1]: https://github.com/braggsystems/shadowbrake/commits/main
 [0.1.0]: https://github.com/braggsystems/shadowbrake/commit/4b6e0ff

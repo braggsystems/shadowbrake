@@ -75,13 +75,18 @@ def test_shadow_does_not_touch_daily_ledger(paths: Paths) -> None:
     assert policy.run_spend_usd == 0.1
 
 
-@pytest.mark.parametrize("content", ["not json", "[1, 2]", '{"x": "y"}'])
-def test_corrupt_ledger_is_replaced(paths: Paths, content: str) -> None:
+@pytest.mark.parametrize(
+    "content", ["not json", "[1, 2]", '{"x": "y"}', '{"x": NaN}', '{"x": -1}', '{"x": true}']
+)
+def test_corrupt_ledger_fails_closed(paths: Paths, content: str) -> None:
     paths.daily.write_text(content)
-    policy = PolicyEngine(daily_ledger_path=paths.daily)
-    policy.record_spend(0.2, counts_toward_daily=True)
-    policy.record_spend(0.3, counts_toward_daily=True)
-    assert policy._daily_spend() == pytest.approx(0.5)
+    capped = PolicyEngine(daily_spend_ceiling_usd=10, daily_ledger_path=paths.daily)
+    assert evaluate(capped).rules == ["daily_spend_ceiling"]
+    uncapped = PolicyEngine(daily_ledger_path=paths.daily)
+    decision = uncapped._reserve(PolicyDecision(allowed=True), 0.2, counts_toward_daily=True)
+    assert decision.rules == ["daily_ledger"]
+    assert uncapped.run_spend_usd == 0.0
+    assert paths.daily.read_text() == content
 
 
 def test_argument_allow_deny_and_validator(paths: Paths) -> None:

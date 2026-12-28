@@ -317,7 +317,10 @@ def test_pump_server_failures(paths: Paths, server: list[str]) -> None:
 
 def test_audit_failure_fails_closed(paths: Paths, server: list[str]) -> None:
     paths.audit.write_text("corrupt\n")
-    replies = drive(make_proxy(paths, server), encode(call(1, "refund_order"), call(2, "get_x")))
+    out = io.BytesIO()
+    data = encode(call(1, "refund_order"), call(2, "get_x"))
+    assert make_proxy(paths, server).run(io.BytesIO(data), out) == 1
+    replies = [json.loads(line) for line in out.getvalue().splitlines()]
     assert len(replies) == 1
     assert replies[0]["error"]["code"] == -32603
 

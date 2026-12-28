@@ -190,7 +190,7 @@ def test_invalid_configuration(paths: Paths) -> None:
     with pytest.raises(ConfigurationError):
         h.tool(mode="write", cost_usd=-1)
     with pytest.raises(ConfigurationError):
-        h.tool()(42)  # type: ignore[arg-type]
+        h.tool()(42)  # type: ignore[call-overload]
     h.mode = "yolo"  # type: ignore[assignment]
     tool = h.tool(mode="write")(lambda: 1)
     with pytest.raises(ConfigurationError):

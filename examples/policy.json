@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "mode": "shadow",
+  "write_tools": [
+    "refund_order",
+    "send_email"
+  ],
+  "read_tools": [
+    "order_status"
+  ],
+  "block_reads_on_kill": false,
+  "redact_audit": true,
+  "max_calls_per_tool": 50,
+  "max_identical_repeats": 2,
+  "spend_ceiling_usd": 5,
+  "daily_spend_ceiling_usd": 50,
+  "daily_ledger_path": ".shadowbrake/daily.json",
+  "default_cost_usd": 0,
+  "block_pii": true,
+  "blocked_patterns": {
+    "drop_table": "(?i)\\bdrop\\s+table\\b"
+  },
+  "deny_args": {
+    "environment": [
+      "production"
+    ]
+  },
+  "tools": {
+    "refund_order": {
+      "max_calls": 3,
+      "max_identical_repeats": 1,
+      "cost_usd": 0.2,
+      "allow_args": {
+        "currency": [
+          "USD",
+          "EUR",
+          "INR"
+        ]
+      },
+      "shadow_result": {
+        "refunded": true,
+        "refund_id": "re_shadow_0001"
+      }
+    }
+  }
+}

@@ -13,10 +13,11 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .audit import AuditLog, burn_in_report, format_report, verify_chain
-from .errors import AuditLogError, ShadowbrakeError
+from .audit import burn_in_report, format_report, format_report_markdown, iter_records, verify_chain
+from .errors import ShadowbrakeError
 from .killswitch import DEFAULT_KILL_PATH, KillSwitch
 from .mcp_proxy import run_mcp_proxy
+from .policy import Policy
 
 __all__ = ["build_parser", "main"]
 
@@ -42,16 +43,14 @@ def cmd_status(args: argparse.Namespace) -> int:
         integrity = verify_chain(audit_path)
     else:
         integrity = {"ok": None, "records": 0, "error": "no audit log"}
-    try:
-        rows = AuditLog(audit_path).read()
-    except AuditLogError:
-        rows = []
-    runs: list[str] = []
+    runs: dict[str, None] = {}
     outcomes: dict[str, int] = {}
-    for row in rows:
+    records = 0
+    for row in iter_records(audit_path, skip_invalid=True):
+        records += 1
         rid = row.get("run_id")
-        if rid and str(rid) not in runs:
-            runs.append(str(rid))
+        if rid:
+            runs.setdefault(str(rid))
         outcome = str(row.get("outcome") or "unknown")
         outcomes[outcome] = outcomes.get(outcome, 0) + 1
     chain = integrity.get("ok")
@@ -61,8 +60,8 @@ def cmd_status(args: argparse.Namespace) -> int:
             {
                 "kill_switch": info,
                 "audit_path": str(audit_path),
-                "audit_records": len(rows),
-                "recent_runs": runs[-5:],
+                "audit_records": records,
+                "recent_runs": list(runs)[-5:],
                 "outcomes": outcomes,
                 "hash_chain_ok": chain,
             }
@@ -73,8 +72,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(f"  source: {info.get('source')}")
         print(f"  reason: {info.get('reason')}")
     print(f"Kill switch file: {info['path']}")
-    print(f"Audit log: {audit_path} ({len(rows)} records)")
-    print(f"Recent runs: {', '.join(runs[-5:]) or '-'}")
+    print(f"Audit log: {audit_path} ({records} records)")
+    print(f"Recent runs: {', '.join(list(runs)[-5:]) or '-'}")
     if outcomes:
         print("Outcomes:")
         for key in sorted(outcomes):
@@ -113,19 +112,20 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     if not path.exists():
         print(f"audit log not found: {path}", file=sys.stderr)
         return EXIT_USAGE
-    rows = AuditLog(path).read()
-    interesting = [
+    # Validate up front so a corrupt line never leaves half-written output behind.
+    for _ in iter_records(path):
+        pass
+    interesting = (
         row
-        for row in rows
+        for row in iter_records(path)
         if row.get("outcome") in ("shadow_intercepted", "policy_blocked", "kill_blocked", "error")
-    ]
+    )
     if args.json:
-        _emit_json(interesting)
+        _stream_json_array(interesting)
         return EXIT_OK
-    if not interesting:
-        print("No intercepted writes or policy/kill blocks.")
-        return EXIT_OK
+    seen = False
     for row in interesting:
+        seen = True
         print(
             f"#{row.get('seq')} run={row.get('run_id')} {row.get('outcome')} "
             f"tool={row.get('tool')} mode={row.get('harness_mode')}"
@@ -139,7 +139,25 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             print(f"  diff: {json.dumps(row.get('diff_preview'), default=str)}")
         if row.get("error"):
             print(f"  error: {row.get('error')}")
+    if not seen:
+        print("No intercepted writes or policy/kill blocks.")
     return EXIT_OK
+
+
+def _stream_json_array(rows: Any) -> None:
+    iterator = iter(rows)
+    first = next(iterator, None)
+    if first is None:
+        print("[]")
+        return
+    out = sys.stdout
+    out.write("[\n")
+    row = first
+    while row is not None:
+        body = json.dumps(row, indent=2, sort_keys=True, default=str)
+        out.write("  " + body.replace("\n", "\n  "))
+        row = next(iterator, None)
+        out.write(",\n" if row is not None else "\n]\n")
 
 
 def cmd_report(args: argparse.Namespace) -> int:
@@ -147,9 +165,15 @@ def cmd_report(args: argparse.Namespace) -> int:
     if not path.exists():
         print(f"audit log not found: {path}", file=sys.stderr)
         return EXIT_USAGE
+    fmt = args.format or ("json" if args.json else "text")
+    if args.json and fmt != "json":
+        print(f"--json conflicts with --format {fmt}", file=sys.stderr)
+        return EXIT_USAGE
     report = burn_in_report(path)
-    if args.json:
+    if fmt == "json":
         _emit_json(report)
+    elif fmt == "markdown":
+        print(format_report_markdown(report))
     else:
         print(format_report(report))
     return EXIT_OK if report["integrity"].get("ok") else EXIT_FAILURE
@@ -167,9 +191,18 @@ def cmd_mcp_wrap(args: argparse.Namespace) -> int:
         print("mcp-wrap requires a server command after --", file=sys.stderr)
         return EXIT_USAGE
     kill_path = args.kill_path or str(Path(args.audit).parent / "killswitch")
+    policy: Policy | None = None
+    if args.policy is not None:
+        if not Path(args.policy).exists():
+            print(f"policy file not found: {args.policy}", file=sys.stderr)
+            return EXIT_USAGE
+        policy = Policy.from_json_file(args.policy)
+        if policy.daily_spend_ceiling_usd is not None and policy.daily_ledger_path is None:
+            policy.daily_ledger_path = Path(args.audit).parent / "daily.json"
     return run_mcp_proxy(
         command,
         mode=args.mode,
+        policy=policy,
         write_tools=_split_names(args.write_tools),
         read_tools=_split_names(args.read_tools),
         audit_path=args.audit,
@@ -211,7 +244,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     report = sub.add_parser("report", help="Burn-in readiness report and hash-chain verification")
     report.add_argument("audit", help="audit log path")
-    report.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    report.add_argument(
+        "--format",
+        choices=["text", "json", "markdown"],
+        default=None,
+        help="output format (default: text)",
+    )
+    report.add_argument("--json", action="store_true", help="alias for --format json")
     report.set_defaults(func=cmd_report)
 
     wrap = sub.add_parser("mcp-wrap", help="Wrap an MCP stdio server and shadow write tools")
@@ -221,7 +260,13 @@ def build_parser() -> argparse.ArgumentParser:
     wrap.add_argument(
         "--read-tools", default="", help="Comma-separated tool names to treat as reads"
     )
-    wrap.add_argument("--mode", default="shadow", choices=["shadow", "enforce", "live"])
+    wrap.add_argument(
+        "--mode",
+        default=None,
+        choices=["shadow", "enforce", "live"],
+        help="harness mode (default: the policy file's mode, else shadow)",
+    )
+    wrap.add_argument("--policy", default=None, metavar="PATH", help="JSON policy file")
     wrap.add_argument("--audit", default=DEFAULT_AUDIT, help="audit log path")
     wrap.add_argument("--kill-path", default=None, help="kill-switch state file")
     wrap.add_argument("--block-reads-on-kill", action="store_true")

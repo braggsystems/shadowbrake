@@ -12,9 +12,10 @@ from .errors import (
 )
 from .harness import Harness, HarnessMode, ShadowResult, ToolKind
 from .killswitch import KillSwitch
-from .policy import PolicyDecision, PolicyEngine, ToolPolicy
+from .policy import Policy, PolicyDecision, PolicyEngine, ToolPolicy
+from .redaction import redact
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 
 __all__ = [
     "AuditLog",
@@ -24,6 +25,7 @@ __all__ = [
     "HarnessMode",
     "KillSwitch",
     "KillSwitchActiveError",
+    "Policy",
     "PolicyDecision",
     "PolicyEngine",
     "PolicyViolationError",
@@ -33,5 +35,6 @@ __all__ = [
     "ToolPolicy",
     "__version__",
     "burn_in_report",
+    "redact",
     "verify_chain",
 ]

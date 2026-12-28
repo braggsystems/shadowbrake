@@ -23,7 +23,7 @@ from shadowbrake import (
     PolicyViolationError,
     ShadowResult,
 )
-from shadowbrake.audit import burn_in_report, format_report
+from shadowbrake.audit import burn_in_report, format_report, format_report_markdown
 
 
 class Store:
@@ -132,7 +132,7 @@ def main() -> None:
     print("7) A clean shadow run, with no policy or kill blocks, passes burn-in")
     clean_audit = work / "clean-audit.jsonl"
     clean = Harness(
-        mode="shadow",
+        mode="live",
         policy=PolicyEngine(max_identical_repeats=3, spend_ceiling_usd=5.00),
         audit_path=clean_audit,
         kill_switch_path=work / "clean-killswitch",
@@ -143,15 +143,25 @@ def main() -> None:
     def clean_lookup(order_id: str) -> dict[str, Any]:
         return dict(store.orders[order_id])
 
-    @clean.tool(mode="write", cost_usd=0.20)
+    @clean.tool(
+        mode="write",
+        cost_usd=0.20,
+        shadow_result=lambda order_id, amount_usd: {
+            "refunded": True,
+            "refund_id": f"re_shadow_{order_id}",
+            "amount_usd": amount_usd,
+        },
+    )
     def clean_refund(order_id: str, amount_usd: float) -> dict[str, Any]:
         store.refunds.append({"order_id": order_id, "amount_usd": amount_usd})
         return {"refunded": True}
 
-    clean_lookup("ord_1042")
-    clean_refund("ord_1042", 12.00)
+    # A scoped override keeps this block in shadow mode even on a live harness.
+    with clean.shadow_mode():
+        clean_lookup("ord_1042")
+        print(f"   clean_refund -> {clean_refund('ord_1042', 12.00)}")
     clean_report = burn_in_report(clean_audit)
-    print(format_report(clean_report))
+    print(format_report_markdown(clean_report))
     if not clean_report["burn_in_passed"] or store.refunds:
         raise SystemExit("demo failed: clean burn-in did not pass")
 

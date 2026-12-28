@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import queue
+import signal
 import subprocess
 import sys
 import threading
@@ -13,9 +15,10 @@ from pathlib import Path
 from typing import IO, Any, Literal
 
 from .audit import AuditLog, json_safe
-from .errors import AuditLogError, ConfigurationError
+from .errors import AuditLogError, ConfigurationError, ShadowbrakeError
 from .killswitch import KillSwitch
-from .policy import PolicyEngine, _redact
+from .policy import PolicyEngine
+from .redaction import redact
 
 __all__ = ["MCPShadowProxy", "classify_tool", "run_mcp_proxy"]
 
@@ -150,14 +153,18 @@ def _write_message(stream: IO[bytes], message: Any, framing: str, lock: threadin
         stream.flush()
 
 
-def _shadow_response(req_id: Any, tool: str, arguments: Any, reason: str) -> dict[str, Any]:
-    payload = {
+def _shadow_response(
+    req_id: Any, tool: str, arguments: Any, reason: str, stub: Any = None
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         "shadowbrake": "intercepted",
         "tool": tool,
         "arguments": arguments,
         "executed": False,
         "reason": reason,
     }
+    if stub is not None:
+        payload["shadow_result"] = json_safe(stub)
     return {
         "jsonrpc": "2.0",
         "id": req_id,
@@ -184,7 +191,7 @@ class MCPShadowProxy:
         self,
         command: list[str],
         *,
-        mode: str = "shadow",
+        mode: str | None = None,
         write_tools: Iterable[str] | None = None,
         read_tools: Iterable[str] | None = None,
         audit_path: str | os.PathLike[str] = ".shadowbrake/audit.jsonl",
@@ -192,19 +199,22 @@ class MCPShadowProxy:
         policy: PolicyEngine | None = None,
         block_reads_on_kill: bool = False,
         run_id: str = "mcp",
+        redact_audit: bool | None = None,
     ) -> None:
         if not command:
             raise ConfigurationError("MCP server command is required")
-        if mode not in {"shadow", "enforce", "live"}:
+        self.policy = policy if policy is not None else PolicyEngine()
+        resolved = mode if mode is not None else (self.policy.mode or "shadow")
+        if resolved not in {"shadow", "enforce", "live"}:
             raise ConfigurationError("mode must be shadow, enforce, or live")
         self.command = list(command)
-        self.mode = mode
-        self.write_tools = list(write_tools or [])
-        self.read_tools = list(read_tools or [])
+        self.mode = resolved
+        self.write_tools = [*self.policy.write_tools, *(write_tools or [])]
+        self.read_tools = [*self.policy.read_tools, *(read_tools or [])]
         self.audit = AuditLog(audit_path)
         self.kill_switch = kill_switch or KillSwitch(Path(audit_path).parent / "killswitch")
-        self.policy = policy if policy is not None else PolicyEngine()
-        self.block_reads_on_kill = block_reads_on_kill
+        self.block_reads_on_kill = block_reads_on_kill or self.policy.block_reads_on_kill
+        self.redact_audit = self.policy.redact_audit if redact_audit is None else redact_audit
         self.run_id = run_id
         self._client_framing = "ndjson"
         self._server_framing = "ndjson"
@@ -212,9 +222,20 @@ class MCPShadowProxy:
         self._out_lock = threading.Lock()
         self._child_lock = threading.Lock()
         self._pending: dict[Any, dict[str, Any]] = {}
-        self._pending_lock = threading.Lock()
+        self._pending_lock = threading.RLock()
+        self._server_failed = False
 
     def _log(self, **event: Any) -> None:
+        policy = event.get("policy")
+        rules = policy.get("rules", []) if isinstance(policy, dict) else []
+        if self.redact_audit or "pii" in rules:
+            if "arguments" in event:
+                event["arguments"] = redact(event["arguments"])
+            preview = event.get("diff_preview")
+            if isinstance(preview, dict) and "arguments" in preview:
+                event["diff_preview"] = {**preview, "arguments": redact(preview["arguments"])}
+            if isinstance(policy, dict):
+                event["policy"] = {**policy, "reasons": redact(policy.get("reasons", []))}
         event.setdefault("run_id", self.run_id)
         event.setdefault("event", "mcp_tool_call")
         event.setdefault("harness_mode", self.mode)
@@ -257,7 +278,13 @@ class MCPShadowProxy:
             return
 
         kind = classify_tool(tool, write_tools=self.write_tools, read_tools=self.read_tools)
-        base: dict[str, Any] = {"tool": tool, "tool_mode": kind, "arguments": arguments}
+        cost = self.policy.cost_for(tool)
+        base: dict[str, Any] = {
+            "tool": tool,
+            "tool_mode": kind,
+            "arguments": arguments,
+            "cost_usd": cost,
+        }
 
         if self._kill_blocked(kind, base, req_id, respond):
             return
@@ -267,44 +294,53 @@ class MCPShadowProxy:
             tool_mode=kind,
             args=(),
             kwargs=arguments,
-            cost_usd=0.0,
+            cost_usd=cost,
             harness_mode=self.mode,
             run_id=self.run_id,
         )
         base["policy"] = decision.to_dict()
+        shadowed = kind == "write" and self.mode == "shadow"
+        if decision.allowed:
+            if self._kill_blocked(kind, base, req_id, respond):
+                return
+            if not shadowed:
+                if is_notification:
+                    # tools/call is a request; a notification cannot be audited on completion.
+                    self._log(
+                        **base, outcome="policy_blocked", error="tools/call notification rejected"
+                    )
+                    return
+                with self._pending_lock:
+                    duplicate = req_id in self._pending
+                if duplicate:
+                    respond(_error_response(req_id, "Duplicate request id", INVALID_REQUEST))
+                    return
+            decision = self.policy._reserve(decision, cost, counts_toward_daily=not shadowed)
+            base["policy"] = decision.to_dict()
         if not decision.allowed:
-            if "pii" in decision.rules:
-                base["arguments"] = _redact(json_safe(arguments))
-                base["policy"] = _redact(base["policy"])
             self._log(**base, outcome="policy_blocked")
-            reasons = "; ".join(base["policy"]["reasons"])
+            shown = decision.reasons
+            if self.redact_audit or "pii" in decision.rules:
+                shown = redact(shown)
+            reasons = "; ".join(shown)
             respond(_error_response(req_id, f"Policy blocked {tool}: {reasons}"))
             return
 
-        if self._kill_blocked(kind, base, req_id, respond):
-            return
-
-        if kind == "write" and self.mode == "shadow":
+        if shadowed:
             self._log(
                 **base,
                 outcome="shadow_intercepted",
                 diff_preview={"action": tool, "arguments": arguments, "applied": False},
             )
-            respond(_shadow_response(req_id, tool, arguments, "write intercepted in shadow mode"))
+            stub = self.policy._tool_policy(tool).shadow_result
+            respond(
+                _shadow_response(req_id, tool, arguments, "write intercepted in shadow mode", stub)
+            )
             return
 
-        if is_notification:
-            # tools/call is a request; a notification form cannot be audited on completion.
-            self._log(**base, outcome="policy_blocked", error="tools/call notification rejected")
-            return
-
+        self.audit.check_writable()
         with self._pending_lock:
-            duplicate = req_id in self._pending
-            if not duplicate:
-                self._pending[req_id] = base
-        if duplicate:
-            respond(_error_response(req_id, "Duplicate request id", INVALID_REQUEST))
-            return
+            self._pending[req_id] = base
         self._forward(child_stdin, msg)
 
     def _kill_blocked(self, kind: str, base: dict[str, Any], req_id: Any, respond: Any) -> bool:
@@ -341,6 +377,7 @@ class MCPShadowProxy:
                 except FramingError as exc:
                     print(f"shadowbrake: dropping server output: {exc}", file=sys.stderr)
                     if exc.fatal:
+                        self._server_failed = True
                         return
                     continue
                 if not framing:
@@ -349,68 +386,119 @@ class MCPShadowProxy:
                 self._server_framing_seen = True
                 self._handle_server_message(msg, client_out)
         except (OSError, ValueError):
+            self._server_failed = True
             return
         except AuditLogError as exc:
+            self._server_failed = True
             print(f"shadowbrake: audit log failure: {exc}", file=sys.stderr)
 
+    def _read_client(self, client_in: IO[bytes], inbox: queue.Queue[Any]) -> None:
+        try:
+            while True:
+                try:
+                    item: Any = _read_message(client_in)
+                except FramingError as exc:
+                    inbox.put(exc)
+                    if exc.fatal:
+                        return
+                    continue
+                inbox.put(item)
+                if not item[1]:
+                    return
+        except (OSError, ValueError) as exc:
+            inbox.put(exc)
+
     def run(self, stdin: IO[bytes] | None = None, stdout: IO[bytes] | None = None) -> int:
-        """Run the proxy until the client closes its input."""
-        client_in = stdin if stdin is not None else sys.stdin.buffer
+        """Run the proxy until the client closes its input or the server exits."""
+        # Read through a private handle so the reader thread never holds sys.stdin's lock.
+        client_in: IO[bytes] = (
+            stdin if stdin is not None else os.fdopen(os.dup(sys.stdin.fileno()), "rb")
+        )
         client_out = stdout if stdout is not None else sys.stdout.buffer
-        child = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        child = subprocess.Popen(
+            self.command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            start_new_session=os.name == "posix",
+        )
         child_stdin = child.stdin
         child_stdout = child.stdout
         if child_stdin is None or child_stdout is None:  # pragma: no cover
             child.kill()
             raise RuntimeError("failed to open MCP server pipes")
 
+        restore = _install_signal_handlers()
         thread = threading.Thread(
             target=self._pump_server, args=(child_stdout, client_out), daemon=True
         )
-        thread.start()
+        inbox: queue.Queue[Any] = queue.Queue(maxsize=64)
+        reader = threading.Thread(target=self._read_client, args=(client_in, inbox), daemon=True)
+        terminated: int | None = None
+        failed = False
         try:
+            thread.start()
+            reader.start()
             while True:
                 try:
-                    msg, framing = _read_message(client_in)
-                except FramingError as exc:
-                    self._client_framing = exc.framing
-                    self._reply(
-                        client_out, _error_response(None, f"Parse error: {exc}", PARSE_ERROR)
-                    )
-                    if exc.fatal:
+                    item = inbox.get(timeout=0.05)
+                except queue.Empty:
+                    if not thread.is_alive():
                         break
                     continue
+                if isinstance(item, FramingError):
+                    self._client_framing = item.framing
+                    self._reply(
+                        client_out, _error_response(None, f"Parse error: {item}", PARSE_ERROR)
+                    )
+                    if item.fatal:
+                        break
+                    continue
+                if isinstance(item, Exception):
+                    break
+                msg, framing = item
                 if not framing:
+                    break
+                if not thread.is_alive():
                     break
                 self._client_framing = framing
                 if not self._server_framing_seen:
                     self._server_framing = framing
                 try:
                     self._handle_client_message(msg, child_stdin, client_out)
-                except AuditLogError as exc:
+                except BrokenPipeError:
+                    raise
+                except (ShadowbrakeError, OSError) as exc:
+                    failed = True
                     req_id = msg.get("id") if isinstance(msg, dict) else None
-                    self._reply(
-                        client_out,
-                        _error_response(
-                            req_id if _valid_id(req_id) else None,
-                            f"Audit log failure: {exc}",
-                            INTERNAL_ERROR,
-                        ),
-                    )
+                    label = "Audit log failure" if isinstance(exc, AuditLogError) else "Error"
+                    if not (isinstance(msg, dict) and "id" not in msg):
+                        self._reply(
+                            client_out,
+                            _error_response(
+                                req_id if _valid_id(req_id) else None,
+                                f"{label}: {exc}",
+                                INTERNAL_ERROR,
+                            ),
+                        )
                     break
         except BrokenPipeError:
             pass
+        except _Terminated as exc:
+            terminated = exc.signum
         finally:
+            restore()
             with contextlib.suppress(OSError):
                 child_stdin.close()
+            if terminated is not None:
+                _signal_child(child, kill=False)
             try:
                 child.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                child.terminate()
+                _signal_child(child, kill=False)
                 try:
                     child.wait(timeout=5)
                 except subprocess.TimeoutExpired:  # pragma: no cover
-                    child.kill()
+                    _signal_child(child, kill=True)
                     child.wait()
             thread.join(timeout=2)
             if not thread.is_alive():
@@ -422,7 +510,49 @@ class MCPShadowProxy:
             for meta in leftover:
                 with contextlib.suppress(AuditLogError, OSError):
                     self._log(**meta, outcome="error", error="server exited before responding")
-        return child.returncode or 0
+        if terminated is not None:
+            return 128 + terminated
+        if failed or self._server_failed:
+            return 1
+        code = child.returncode or 0
+        return 128 - code if code < 0 else code
+
+
+class _Terminated(BaseException):
+    def __init__(self, signum: int) -> None:
+        super().__init__(signum)
+        self.signum = signum
+
+
+def _install_signal_handlers() -> Any:
+    if threading.current_thread() is not threading.main_thread():
+        return lambda: None
+
+    def handler(signum: int, frame: Any) -> None:
+        raise _Terminated(signum)
+
+    names = ("SIGTERM", "SIGHUP")
+    previous: list[tuple[int, Any]] = []
+    for name in names:
+        signum = getattr(signal, name, None)
+        if signum is not None:
+            previous.append((signum, signal.signal(signum, handler)))
+
+    def restore() -> None:
+        for signum, old in previous:
+            signal.signal(signum, old)
+
+    return restore
+
+
+def _signal_child(child: subprocess.Popen[bytes], *, kill: bool) -> None:
+    if os.name == "posix":
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(child.pid, signal.SIGKILL if kill else signal.SIGTERM)
+    elif kill:  # pragma: no cover
+        child.kill()
+    else:  # pragma: no cover
+        child.terminate()
 
 
 def run_mcp_proxy(command: list[str], **kwargs: Any) -> int:

@@ -2,33 +2,30 @@
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import inspect
 import json
 import math
+import os
 import re
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
-from ._io import atomic_write_text, path_lock
-from .errors import ConfigurationError
+from ._io import atomic_write_text, sidecar_lock
+from ._serialize import json_safe
+from .errors import ConfigurationError, ShadowbrakeError
+from .redaction import PII_PATTERNS, find_pii, iter_strings, redact
 
-__all__ = ["PII_PATTERNS", "PolicyDecision", "PolicyEngine", "ToolPolicy"]
-
-PII_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("email", re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", re.I)),
-    ("credit_card", re.compile(r"\b(?:\d[ -]*?){13,19}\b")),
-    ("ssn", re.compile(r"\b\d{3}-\d{2}-\d{4}\b")),
-    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("api_key", re.compile(r"\b(?:sk|rk|pk)-[A-Za-z0-9_\-]{16,}\b")),
-    ("bearer_token", re.compile(r"\bBearer\s+[A-Za-z0-9._\-+=/]{12,}\b", re.I)),
-    ("private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
-]
+__all__ = ["PII_PATTERNS", "Policy", "PolicyDecision", "PolicyEngine", "ToolPolicy"]
 
 _EPSILON = 1e-12
+_redact = redact
+_EngineT = TypeVar("_EngineT", bound="PolicyEngine")
 
 
 @dataclass
@@ -45,7 +42,11 @@ class PolicyDecision:
 
 @dataclass
 class ToolPolicy:
-    """Per-tool overrides for PolicyEngine."""
+    """Per-tool overrides for PolicyEngine.
+
+    cost_usd and shadow_result are used by the MCP proxy, where tools are not
+    decorated in Python.
+    """
 
     max_calls: int | None = None
     max_identical_repeats: int | None = None
@@ -53,69 +54,55 @@ class ToolPolicy:
     deny_args: dict[str, list[Any]] | None = None
     validators: list[Callable[..., Any]] = field(default_factory=list)
     block_pii: bool | None = None
+    cost_usd: float | None = None
+    shadow_result: Any = None
+
+    def __post_init__(self) -> None:
+        _check_limit("max_calls", self.max_calls)
+        _check_limit("max_identical_repeats", self.max_identical_repeats)
+        _check_limit("cost_usd", self.cost_usd)
 
 
 def _fingerprint(tool: str, named: dict[str, Any]) -> str:
+    return json.dumps(
+        {"tool": tool, "arguments": json_safe(named)}, sort_keys=True, separators=(",", ":")
+    )
+
+
+def _signature(fn: Callable[..., Any]) -> inspect.Signature | None:
     try:
-        return json.dumps({"tool": tool, "arguments": named}, sort_keys=True, default=repr)
-    except (TypeError, ValueError, RecursionError):
-        return repr((tool, named))
+        return inspect.signature(fn)
+    except (TypeError, ValueError):
+        return None
 
 
-def _flatten_strings(value: Any) -> list[str]:
-    out: list[str] = []
-    if isinstance(value, str):
-        out.append(value)
-    elif isinstance(value, Mapping):
-        for k, v in value.items():
-            out.append(str(k))
-            out.extend(_flatten_strings(v))
-    elif isinstance(value, (list, tuple, set, frozenset)):
-        for item in value:
-            out.extend(_flatten_strings(item))
-    elif isinstance(value, (int, float)) and not isinstance(value, bool):
-        out.append(str(value))
-    return out
-
-
-def _redact(value: Any) -> Any:
-    """Mask PII and secret patterns inside a JSON-like structure."""
-    if isinstance(value, str):
-        for label, pattern in PII_PATTERNS:
-            value = pattern.sub(f"[REDACTED:{label}]", value)
-        return value
-    if isinstance(value, Mapping):
-        return {_redact(str(k)): _redact(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_redact(v) for v in value]
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        text = str(value)
-        masked = _redact(text)
-        return value if masked == text else masked
-    return value
-
-
-def _bound_arguments(
-    fn: Callable[..., Any] | None, args: tuple[Any, ...], kwargs: dict[str, Any]
+def _bind(
+    sig: inspect.Signature | None, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> dict[str, Any]:
-    if fn is not None:
+    if sig is not None:
         try:
-            sig = inspect.signature(fn)
             bound = sig.bind_partial(*args, **kwargs)
-        except (TypeError, ValueError):
+        except TypeError:
             pass
         else:
             bound.apply_defaults()
             data: dict[str, Any] = {}
+            first = next(iter(sig.parameters), None)
             for key, value in bound.arguments.items():
                 if sig.parameters[key].kind is inspect.Parameter.VAR_KEYWORD:
                     data.update(value)
-                elif key not in ("self", "cls"):
+                elif not (key == first and key in ("self", "cls")):
                     data[key] = value
             return data
     merged = {f"arg{i}": v for i, v in enumerate(args)}
     merged.update(kwargs)
     return merged
+
+
+def _bound_arguments(
+    fn: Callable[..., Any] | None, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    return _bind(_signature(fn) if fn is not None else None, args, kwargs)
 
 
 def _reject_awaitable(result: Any, message: str) -> None:
@@ -127,7 +114,13 @@ def _reject_awaitable(result: Any, message: str) -> None:
 
 
 def _check_limit(name: str, value: float | None) -> None:
-    if value is not None and (not math.isfinite(value) or value < 0):
+    if value is None:
+        return
+    ok = False
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        with contextlib.suppress(OverflowError):
+            ok = math.isfinite(value) and value >= 0
+    if not ok:
         raise ConfigurationError(f"{name} must be a non-negative finite number, got {value!r}")
 
 
@@ -135,11 +128,31 @@ def _today() -> str:
     return datetime.now(timezone.utc).date().isoformat()
 
 
+def _compile_patterns(
+    patterns: Mapping[str, str] | list[str] | None,
+) -> list[tuple[str, re.Pattern[str]]]:
+    if not patterns:
+        return []
+    items = patterns.items() if isinstance(patterns, Mapping) else ((p, p) for p in patterns)
+    compiled: list[tuple[str, re.Pattern[str]]] = []
+    for label, source in items:
+        try:
+            compiled.append((str(label), re.compile(source)))
+        except (re.error, TypeError) as exc:
+            raise ConfigurationError(f"invalid blocked pattern {label!r}: {exc}") from exc
+    return compiled
+
+
+class _LedgerError(ShadowbrakeError):
+    pass
+
+
 class PolicyEngine:
     """Evaluate tool calls against deterministic limits.
 
     Counters are per harness run and safe to share across threads. Daily spend
-    is persisted so a ceiling survives process restarts.
+    is persisted so a ceiling survives process restarts and is shared across
+    processes that use the same ledger.
     """
 
     def __init__(
@@ -156,11 +169,14 @@ class PolicyEngine:
         validators: list[Callable[..., Any]] | None = None,
         allow_args: dict[str, list[Any]] | None = None,
         deny_args: dict[str, list[Any]] | None = None,
+        blocked_patterns: Mapping[str, str] | list[str] | None = None,
+        default_cost_usd: float = 0.0,
     ) -> None:
         _check_limit("max_calls_per_tool", max_calls_per_tool)
         _check_limit("max_identical_repeats", max_identical_repeats)
         _check_limit("spend_ceiling_usd", spend_ceiling_usd)
         _check_limit("daily_spend_ceiling_usd", daily_spend_ceiling_usd)
+        _check_limit("default_cost_usd", default_cost_usd)
         self.max_calls_per_tool = max_calls_per_tool
         self.max_identical_repeats = max_identical_repeats
         self.spend_ceiling_usd = spend_ceiling_usd
@@ -172,10 +188,38 @@ class PolicyEngine:
         self.validators = list(validators or [])
         self.allow_args = allow_args
         self.deny_args = deny_args
+        self.blocked_patterns = _compile_patterns(blocked_patterns)
+        self.default_cost_usd = float(default_cost_usd or 0.0)
+        # Deployment settings carried by a policy file and consumed by the MCP proxy.
+        self.mode: str | None = None
+        self.write_tools: list[str] = []
+        self.read_tools: list[str] = []
+        self.block_reads_on_kill = False
+        self.redact_audit = True
         self._lock = threading.RLock()
         self._calls: dict[str, int] = {}
         self._identical: dict[str, int] = {}
+        self._memory_ledger: dict[str, float] = {}
         self.run_spend_usd = 0.0
+
+    @classmethod
+    def from_dict(
+        cls: type[_EngineT],
+        data: Mapping[str, Any],
+        *,
+        base_dir: str | os.PathLike[str] | None = None,
+    ) -> _EngineT:
+        """Build a policy from a parsed JSON policy document."""
+        from ._config import build_policy
+
+        return build_policy(cls, data, Path(base_dir) if base_dir is not None else None)
+
+    @classmethod
+    def from_json_file(cls: type[_EngineT], path: str | os.PathLike[str]) -> _EngineT:
+        """Load a policy from a JSON file. Raises ConfigurationError on invalid input."""
+        from ._config import load_policy
+
+        return load_policy(cls, Path(path))
 
     def reset_run(self) -> None:
         """Clear per-run counters and spend."""
@@ -187,32 +231,65 @@ class PolicyEngine:
     def _tool_policy(self, tool: str) -> ToolPolicy:
         return self.tool_policies.get(tool) or ToolPolicy()
 
+    def cost_for(self, tool: str) -> float:
+        """Return the configured per-call cost for tool."""
+        cost = self._tool_policy(tool).cost_usd
+        return float(cost) if cost is not None else self.default_cost_usd
+
+    @contextlib.contextmanager
+    def _ledger_guard(self) -> Iterator[None]:
+        if self.daily_ledger_path is None:
+            yield
+            return
+        with sidecar_lock(self.daily_ledger_path):
+            yield
+
     def _load_ledger(self) -> dict[str, float]:
-        if not self.daily_ledger_path or not self.daily_ledger_path.exists():
-            return {}
+        if self.daily_ledger_path is None:
+            return dict(self._memory_ledger)
         try:
-            loaded = json.loads(self.daily_ledger_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                return {str(k): float(v) for k, v in loaded.items()}
-        except (OSError, TypeError, ValueError):
-            pass
-        return {}
+            raw = self.daily_ledger_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            raise _LedgerError(f"daily ledger unreadable: {exc}") from exc
+        try:
+            loaded = json.loads(raw)
+            if not isinstance(loaded, dict):
+                raise ValueError("ledger is not a JSON object")
+            data: dict[str, float] = {}
+            for k, v in loaded.items():
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    raise ValueError(f"ledger value for {k!r} is not a number")
+                amount = float(v)
+                if not math.isfinite(amount) or amount < 0:
+                    raise ValueError(f"ledger value for {k!r} is invalid")
+                data[str(k)] = amount
+        except (ValueError, OverflowError, RecursionError) as exc:
+            raise _LedgerError(f"daily ledger corrupt: {exc}") from exc
+        return data
 
     def _daily_spend(self) -> float:
         return self._load_ledger().get(_today(), 0.0)
 
     def record_spend(self, cost_usd: float, *, counts_toward_daily: bool) -> None:
         """Add cost_usd to the run total and optionally the daily ledger."""
+        _check_limit("cost_usd", cost_usd)
         cost = float(cost_usd or 0.0)
         with self._lock:
-            self.run_spend_usd += cost
-            ledger = self.daily_ledger_path
-            if counts_toward_daily and ledger and cost:
-                with path_lock(ledger):
+            if counts_toward_daily and cost:
+                with self._ledger_guard():
                     data = self._load_ledger()
                     day = _today()
                     data[day] = data.get(day, 0.0) + cost
-                    atomic_write_text(ledger, json.dumps(data, indent=2, sort_keys=True) + "\n")
+                    if self.daily_ledger_path is None:
+                        self._memory_ledger = {day: data[day]}
+                    else:
+                        atomic_write_text(
+                            self.daily_ledger_path,
+                            json.dumps(data, indent=2, sort_keys=True) + "\n",
+                        )
+            self.run_spend_usd += cost
 
     def _spend_violations(self, cost: float) -> list[tuple[str, str]]:
         found: list[tuple[str, str]] = []
@@ -226,7 +303,11 @@ class PolicyEngine:
                 )
             )
         if self.daily_spend_ceiling_usd is not None:
-            daily_projected = self._daily_spend() + cost
+            try:
+                daily_projected = self._daily_spend() + cost
+            except _LedgerError as exc:
+                found.append(("daily_spend_ceiling", str(exc)))
+                return found
             # Shadow estimates do not hit the daily ledger, but a projected breach still blocks.
             if daily_projected > self.daily_spend_ceiling_usd + _EPSILON:
                 found.append(
@@ -251,12 +332,36 @@ class PolicyEngine:
         run_id: str | None = None,
     ) -> PolicyDecision:
         """Count this attempt and evaluate every configured rule."""
+        return self._evaluate_named(
+            tool=tool,
+            tool_mode=tool_mode,
+            named=_bound_arguments(fn, args, kwargs),
+            cost_usd=cost_usd,
+            harness_mode=harness_mode,
+            run_id=run_id,
+        )
+
+    def _evaluate_named(
+        self,
+        *,
+        tool: str,
+        tool_mode: str,
+        named: dict[str, Any],
+        cost_usd: float,
+        harness_mode: str,
+        run_id: str | None,
+        safe: dict[str, Any] | None = None,
+    ) -> PolicyDecision:
         reasons: list[str] = []
         rules: list[str] = []
         tp = self._tool_policy(tool)
-        named = _bound_arguments(fn, args, kwargs)
+        _check_limit("cost_usd", cost_usd)
         cost = float(cost_usd or 0.0)
-        fp = _fingerprint(tool, named)
+        if safe is None:
+            safe = json_safe(named)
+        fp = hashlib.sha256(
+            json.dumps([tool, safe], sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
 
         with self._lock:
             # Count this attempt before deciding, so a loop cannot slip past the cap.
@@ -288,27 +393,43 @@ class PolicyEngine:
         allow = tp.allow_args if tp.allow_args is not None else self.allow_args
         deny = tp.deny_args if tp.deny_args is not None else self.deny_args
         for key, allowed_values in (allow or {}).items():
-            if key in named and named[key] not in allowed_values:
-                reasons.append(f"argument {key!r}={named[key]!r} is not in the allowlist")
-                rules.append("allowlist")
+            if key in named:
+                try:
+                    ok = bool(named[key] in allowed_values)
+                except Exception:
+                    ok = False
+                if not ok:
+                    reasons.append(f"argument {key!r}={safe.get(key)!r} is not in the allowlist")
+                    rules.append("allowlist")
         for key, denied_values in (deny or {}).items():
-            if key in named and named[key] in denied_values:
-                reasons.append(f"argument {key!r}={named[key]!r} is denylisted")
-                rules.append("denylist")
+            if key in named:
+                try:
+                    hit = bool(named[key] in denied_values)
+                except Exception:
+                    hit = True
+                if hit:
+                    reasons.append(f"argument {key!r}={safe.get(key)!r} is denylisted")
+                    rules.append("denylist")
 
         block_pii = self.block_pii if tp.block_pii is None else tp.block_pii
         if block_pii:
-            blob = "\n".join(_flatten_strings(named))
-            for label, pattern in PII_PATTERNS:
+            label = find_pii(safe)
+            if label is not None:
+                reasons.append(f"argument contains blocked {label} pattern")
+                rules.append("pii")
+
+        if self.blocked_patterns:
+            blob = "\n".join(iter_strings(safe))
+            for name, pattern in self.blocked_patterns:
                 if pattern.search(blob):
-                    reasons.append(f"argument contains blocked {label} pattern")
-                    rules.append("pii")
+                    reasons.append(f"argument matches blocked pattern {name!r}")
+                    rules.append("blocked_pattern")
                     break
 
         for validator in [*self.validators, *tp.validators]:
             vname = getattr(validator, "__name__", "validator")
             try:
-                result = validator(tool, named)
+                result = validator(tool, dict(named))
             except Exception as exc:
                 reasons.append(f"custom validator {vname} failed: {type(exc).__name__}")
                 rules.append("validator")
@@ -326,7 +447,7 @@ class PolicyEngine:
                 "tool": tool,
                 "tool_mode": tool_mode,
                 "harness_mode": harness_mode,
-                "arguments": named,
+                "arguments": dict(named),
                 "cost_usd": cost_usd,
                 "run_id": run_id,
             }
@@ -354,12 +475,23 @@ class PolicyEngine:
             return decision
         cost = float(cost_usd or 0.0)
         with self._lock:
-            spend = self._spend_violations(cost)
-            if spend:
-                return PolicyDecision(
-                    allowed=False,
-                    reasons=[reason for _, reason in spend],
-                    rules=[rule for rule, _ in spend],
-                )
-            self.record_spend(cost, counts_toward_daily=counts_toward_daily)
+            guard: contextlib.AbstractContextManager[None] = (
+                self._ledger_guard() if counts_toward_daily and cost else contextlib.nullcontext()
+            )
+            with guard:
+                spend = self._spend_violations(cost)
+                if spend:
+                    return PolicyDecision(
+                        allowed=False,
+                        reasons=[reason for _, reason in spend],
+                        rules=[rule for rule, _ in spend],
+                    )
+                try:
+                    self.record_spend(cost, counts_toward_daily=counts_toward_daily)
+                except _LedgerError as exc:
+                    return PolicyDecision(allowed=False, reasons=[str(exc)], rules=["daily_ledger"])
         return decision
+
+
+class Policy(PolicyEngine):
+    """A PolicyEngine that can be loaded with Policy.from_json_file(path)."""

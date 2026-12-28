@@ -88,11 +88,45 @@ flowchart LR
 
 | Harness mode | Read tools | Write tools |
 | --- | --- | --- |
-| `shadow` | Execute normally | Intercepted before the function body. Returns a `ShadowResult`, or your `dry_run_return` value/callable. Real state is not changed. |
+| `shadow` | Execute normally | Intercepted before the function body. Returns a `ShadowResult`, or your `shadow_result` stub. Real state is not changed. |
 | `enforce` | Execute normally | Execute only if every policy passes and the kill switch is off. Otherwise raises `PolicyViolationError` or `KillSwitchActiveError`. |
 | `live` | Execute normally | Same gate as `enforce`. Live is for production after burn-in. It does not bypass policies or the kill switch. |
 
-Sync and async tools are both supported. Decorated tools keep their original signature for type checkers. Mark every side-effecting tool with `mode="write"`, because `@harness.tool()` defaults to `read`.
+Sync and async functions, generators, bound methods, `@classmethod`, `@staticmethod`, `functools.partial`, and callable objects are all supported. Decorated tools keep their original signature for type checkers. Mark every side-effecting tool with `mode="write"`, because `@harness.tool()` defaults to `read`.
+
+### Realistic shadow results
+
+Pass `shadow_result` so a multi-step agent can keep going through a full trajectory during burn-in. A static value is deep-copied for each call. A callable is invoked with the same arguments the tool received.
+
+```python
+@harness.tool(
+    mode="write",
+    cost_usd=0.20,
+    shadow_result=lambda order_id, amount_usd: {
+        "refunded": True,
+        "refund_id": f"re_shadow_{order_id}",
+        "amount_usd": amount_usd,
+    },
+)
+def issue_refund(order_id: str, amount_usd: float) -> dict[str, Any]:
+    return payments.refund(order_id, amount_usd)
+```
+
+`dry_run_return` still works as a deprecated alias.
+
+### Scoped mode overrides
+
+`mode_override` changes the mode for the current thread or asyncio task only. It is backed by a `contextvars.ContextVar`, so concurrent requests keep their own mode.
+
+```python
+with harness.mode_override("shadow"):
+    run_checkout_agent(order_id)
+
+with harness.shadow_mode():  # shorthand for mode_override("shadow")
+    run_checkout_agent(order_id)
+```
+
+`harness.effective_mode` reports the mode in force. Threads you start yourself do not inherit the override; wrap their work in its own `mode_override`.
 
 ## Policies
 
@@ -101,9 +135,10 @@ Sync and async tools are both supported. Decorated tools keep their original sig
 - per-tool max calls per run
 - identical-argument retry loops
 - USD spend ceiling per run
-- global daily USD spend ceiling (persisted ledger)
+- global daily USD spend ceiling (UTC days, persisted ledger shared safely across processes)
 - argument allowlists and denylists
-- PII and secret patterns (email, card-like numbers, SSN, API keys, bearer tokens, private keys)
+- PII and secret patterns (email, Luhn-valid card numbers, SSN, JWTs, AWS, Stripe, GitHub, Slack, Google and `sk-` style keys, bearer tokens, private keys)
+- custom `blocked_patterns` regular expressions
 - custom validator functions
 - `on_write_attempt` approval hook for human-in-the-loop escalation
 
@@ -131,15 +166,17 @@ harness = Harness(mode="enforce", policy=policy)
 
 A blocked call raises `PolicyViolationError` and is written to the audit log as `policy_blocked`. Validators and the approval hook must be synchronous. If either raises, the call is blocked.
 
+Retry-loop detection normalizes arguments first, so `datetime`, `Decimal`, `UUID`, `Path`, `bytes`, sets, enums, dataclasses, and custom objects all fingerprint deterministically. A corrupt daily ledger blocks spending instead of silently resetting to zero.
+
 ## Kill switch
 
 Before every write, Shadowbrake checks:
 
 - the state file (default `.shadowbrake/killswitch`, next to the audit log)
-- the environment variable `SHADOWBRAKE_KILL=1`
+- the environment variable `SHADOWBRAKE_KILL=1` (only empty, `0`, `false`, `no`, and `off` count as off; any other value trips it)
 - an in-process trip via `harness.kill(..., persist=False)`
 
-If any is active, the write raises `KillSwitchActiveError`. Reads still run unless `block_reads_on_kill=True`.
+If any is active, the write raises `KillSwitchActiveError`. An unreadable or corrupt state file also counts as active. Reads still run unless `block_reads_on_kill=True`.
 
 ```bash
 shadowbrake kill --reason "duplicate refunds in checkout agent"
@@ -149,12 +186,15 @@ shadowbrake resume
 
 ## Audit trail
 
-Every tool call is appended to a JSONL log. Each record stores the run id, tool, arguments, caller file/line/function, policy decision, outcome, and cost, plus `prev_hash` and a SHA-256 `hash` chained from the previous record. When a call is blocked for PII, the matching values are redacted before logging.
+Every tool call is appended to a JSONL log. Each record stores the run id, tool, arguments, caller file/line/function, policy decision, outcome, and cost, plus `prev_hash` and a SHA-256 `hash` chained from the previous record. PII and secrets are redacted before anything is written, including values under keys such as `api_key`, `authorization`, `password`, `token`, and `secret`. Your original objects are never modified. Pass `Harness(redact_audit=False)` to opt out.
 
 ```bash
 shadowbrake inspect .shadowbrake/audit.jsonl
 shadowbrake report .shadowbrake/audit.jsonl
+shadowbrake report .shadowbrake/audit.jsonl --format markdown
 ```
+
+`report --format` accepts `text` (default), `json`, or `markdown`. The Markdown form includes a per-tool table you can paste into a pull request before promoting an agent to `live`.
 
 `report` verifies the hash chain and prints a shadow burn-in verdict: reads executed, writes intercepted, policy blocks, kill-switch blocks, tool errors, and estimated cost. Burn-in passes only when the chain is intact, the log contains shadow-mode events, no write executed while in shadow mode, and there are no policy blocks, kill-switch blocks, or tool errors.
 
@@ -168,18 +208,79 @@ shadowbrake mcp-wrap --write-tools refund_order,send_email -- python my_mcp_serv
 
 The proxy speaks newline-delimited JSON-RPC and Content-Length framing. It forwards reads and protocol messages, and answers shadowed writes with a structured result that says the call was intercepted.
 
+The proxy exits when the client closes stdin or the server exits. On SIGTERM it shuts down the server's process group and exits with code 143.
+
+### Policy files
+
+Configure the wrapper without writing glue code:
+
+```bash
+shadowbrake mcp-wrap --policy examples/policy.json -- python my_mcp_server.py
+```
+
+The same file can be loaded in Python with `Policy.from_json_file("policy.json")` and passed to `Harness(policy=...)`. See [examples/policy.json](examples/policy.json).
+
+```json
+{
+  "version": 1,
+  "mode": "shadow",
+  "write_tools": ["refund_order"],
+  "read_tools": ["order_status"],
+  "max_calls_per_tool": 50,
+  "max_identical_repeats": 2,
+  "spend_ceiling_usd": 5.0,
+  "daily_spend_ceiling_usd": 50.0,
+  "block_pii": true,
+  "blocked_patterns": {"drop_table": "(?i)\\bdrop\\s+table\\b"},
+  "deny_args": {"environment": ["production"]},
+  "tools": {
+    "refund_order": {
+      "max_calls": 3,
+      "cost_usd": 0.2,
+      "allow_args": {"currency": ["USD", "EUR"]},
+      "shadow_result": {"refunded": true, "refund_id": "re_shadow_0001"}
+    }
+  }
+}
+```
+
+Every key is optional. Unknown keys, duplicate keys, and wrong types are rejected.
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `version` | `1` | Schema version. |
+| `mode` | `shadow`, `enforce`, `live` | MCP proxy mode. `--mode` overrides it. |
+| `write_tools`, `read_tools` | list of strings | Explicit MCP tool classification. CLI lists are added to these. |
+| `block_reads_on_kill` | boolean | Also block reads while the kill switch is active. |
+| `redact_audit` | boolean | Redact PII and secrets in the audit log (default `true`). |
+| `max_calls_per_tool` | integer | Per-tool call cap for each run. |
+| `max_identical_repeats` | integer | Retry-loop cap for identical arguments. |
+| `spend_ceiling_usd` | number | Spend cap per run. |
+| `daily_spend_ceiling_usd` | number | Spend cap per UTC day. |
+| `daily_ledger_path` | string | Ledger file, relative to the policy file. `mcp-wrap` defaults to `daily.json` next to the audit log. |
+| `default_cost_usd` | number | Cost charged for each MCP tool call without its own `cost_usd`. |
+| `block_pii` | boolean | Block calls whose arguments contain PII or secrets. |
+| `blocked_patterns` | list of regexes, or object of name to regex | Block calls whose arguments match. |
+| `allow_args`, `deny_args` | object of argument name to list | Argument allowlists and denylists. |
+| `tools` | object of tool name to tool policy | Per-tool overrides. |
+
+Each entry in `tools` accepts `max_calls`, `max_identical_repeats`, `allow_args`, `deny_args`, `block_pii`, `cost_usd`, and `shadow_result`. `cost_usd` and `shadow_result` apply to MCP calls; a shadowed MCP call includes `shadow_result` in its structured response.
+
 ## CLI
 
 ```text
-shadowbrake status [--audit PATH] [--json]
-shadowbrake kill [--reason TEXT] [--json]
-shadowbrake resume [--json]
+shadowbrake --version
+shadowbrake status [--audit PATH] [--kill-path PATH] [--json]
+shadowbrake kill [--reason TEXT] [--kill-path PATH] [--json]
+shadowbrake resume [--kill-path PATH] [--json]
 shadowbrake inspect AUDIT [--json]
-shadowbrake report AUDIT [--json]
-shadowbrake mcp-wrap [--mode MODE] [--write-tools A,B] [--read-tools C,D] -- COMMAND ...
+shadowbrake report AUDIT [--format text|json|markdown] [--json]
+shadowbrake mcp-wrap [--mode shadow|enforce|live] [--policy PATH] [--write-tools A,B]
+                     [--read-tools C,D] [--audit PATH] [--kill-path PATH]
+                     [--block-reads-on-kill] -- COMMAND ...
 ```
 
-Exit codes: `0` success, `1` failed check or runtime error, `2` usage error or missing audit log.
+Exit codes: `0` success, `1` failed check or runtime error, `2` usage error or missing audit log or policy file.
 
 ## Demo
 
