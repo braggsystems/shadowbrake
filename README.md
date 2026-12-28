@@ -5,6 +5,8 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Dependencies: 0](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](pyproject.toml)
 
+Showcase: [braggsystems.github.io/shadowbrake](https://braggsystems.github.io/shadowbrake/) · Built by [Bragg Systems](https://braggsystems.com)
+
 **Run AI agents in shadow mode. Intercept writes before they touch production. Stop a runaway agent with a kill switch.**
 
 Shadowbrake is a zero-dependency Python harness for teams putting operational agents into production. Reads go through. Writes can be held back, checked against deterministic policies, logged in a tamper-evident audit trail, and killed globally.
