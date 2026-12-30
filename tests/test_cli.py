@@ -135,7 +135,7 @@ def test_mcp_wrap_arguments(paths: Paths, monkeypatch: pytest.MonkeyPatch) -> No
     assert main(argv) == 0
     assert seen["command"] == ["srv", "-x"]
     assert seen["write_tools"] == ["a", "b"]
-    assert seen["kill_switch"].path == paths.kill
+    assert seen["kill_switch"].path == paths.root / "default-killswitch"
 
 
 def test_mcp_wrap_missing_binary(paths: Paths) -> None:

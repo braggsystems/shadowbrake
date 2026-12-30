@@ -15,20 +15,23 @@ from typing import Any
 from . import __version__
 from .audit import burn_in_report, format_report, format_report_markdown, iter_records, verify_chain
 from .errors import ShadowbrakeError
-from .killswitch import DEFAULT_KILL_PATH, KillSwitch
+from .killswitch import KillSwitch
 from .mcp_proxy import run_mcp_proxy
 from .policy import Policy
 
 __all__ = ["build_parser", "main"]
 
 DEFAULT_AUDIT = ".shadowbrake/audit.jsonl"
+KILL_PATH_HELP = (
+    "kill-switch state file (default: $SHADOWBRAKE_KILL_PATH or ~/.shadowbrake/killswitch)"
+)
 EXIT_OK = 0
 EXIT_FAILURE = 1
 EXIT_USAGE = 2
 
 
 def _kill(path: str | None) -> KillSwitch:
-    return KillSwitch(path or DEFAULT_KILL_PATH)
+    return KillSwitch(path or None)
 
 
 def _emit_json(payload: Any) -> None:
@@ -190,7 +193,7 @@ def cmd_mcp_wrap(args: argparse.Namespace) -> int:
     if not command:
         print("mcp-wrap requires a server command after --", file=sys.stderr)
         return EXIT_USAGE
-    kill_path = args.kill_path or str(Path(args.audit).parent / "killswitch")
+    kill_path = args.kill_path
     policy: Policy | None = None
     if args.policy is not None:
         if not Path(args.policy).exists():
@@ -220,7 +223,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command_name", required=True)
 
     def common(p: argparse.ArgumentParser) -> None:
-        p.add_argument("--kill-path", default=None, help="kill-switch state file")
+        p.add_argument("--kill-path", default=None, help=KILL_PATH_HELP)
         p.add_argument("--json", action="store_true", help="emit machine-readable JSON")
 
     status = sub.add_parser("status", help="Show kill-switch state and audit stats")
@@ -268,7 +271,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     wrap.add_argument("--policy", default=None, metavar="PATH", help="JSON policy file")
     wrap.add_argument("--audit", default=DEFAULT_AUDIT, help="audit log path")
-    wrap.add_argument("--kill-path", default=None, help="kill-switch state file")
+    wrap.add_argument("--kill-path", default=None, help=KILL_PATH_HELP)
     wrap.add_argument("--block-reads-on-kill", action="store_true")
     wrap.add_argument("command", nargs=argparse.REMAINDER)
     wrap.set_defaults(func=cmd_mcp_wrap)

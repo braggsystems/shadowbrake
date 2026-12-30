@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- The default kill switch no longer depends on the current folder. It was `.shadowbrake/killswitch` relative to wherever the process started, so `shadowbrake kill` run from another folder did not stop a running agent. The default is now `~/.shadowbrake/killswitch` for `Harness`, `MCPShadowProxy` and every CLI command, and `SHADOWBRAKE_KILL_PATH` overrides it. Explicit relative paths are made absolute once, when the switch is created.
+
+### Breaking
+
+- `Harness` and `MCPShadowProxy` no longer place the kill switch next to a custom `audit_path`. Pass `kill_switch_path` (or `--kill-path`) to keep a per-project switch.
+
 ## [0.3.0] - 2026-12-28
 
 ### Breaking

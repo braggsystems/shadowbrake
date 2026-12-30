@@ -214,7 +214,7 @@ Retry-loop detection normalizes arguments first, so `datetime`, `Decimal`, `UUID
 
 Before every write, Shadowbrake checks:
 
-- the storage backend (by default a state file at `.shadowbrake/killswitch`, next to the audit log)
+- the storage backend (by default a state file at `~/.shadowbrake/killswitch`, or the path in `SHADOWBRAKE_KILL_PATH`; it does not depend on the current folder, so `shadowbrake kill` reaches an agent started anywhere on the machine)
 - the environment variable `SHADOWBRAKE_KILL=1` (only empty, `0`, `false`, `no`, and `off` count as off; any other value trips it)
 - an in-process trip via `harness.kill(..., persist=False)`
 

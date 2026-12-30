@@ -86,7 +86,8 @@ class FileKillSwitchBackend:
     """Kill-switch state stored as a local file. The file's presence means active."""
 
     def __init__(self, path: str | os.PathLike[str]) -> None:
-        self.path = Path(path)
+        # Resolve once, so a later os.chdir() cannot point the switch somewhere else.
+        self.path = Path(os.path.abspath(Path(path).expanduser()))
 
     def is_active(self) -> bool:
         try:

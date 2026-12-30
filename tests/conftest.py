@@ -35,8 +35,10 @@ def shadow_of(value: object) -> ShadowResult:
 
 
 @pytest.fixture(autouse=True)
-def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
+def _clean_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv("SHADOWBRAKE_KILL", raising=False)
+    # Keep the default kill switch out of the real home directory.
+    monkeypatch.setenv("SHADOWBRAKE_KILL_PATH", str(tmp_path / "default-killswitch"))
 
 
 @pytest.fixture

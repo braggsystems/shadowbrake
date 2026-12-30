@@ -12,7 +12,6 @@ import sys
 import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import IO, Any, Literal
 
 from .audit import AuditLog, json_safe
@@ -226,7 +225,7 @@ class MCPShadowProxy:
         self.write_tools = [*self.policy.write_tools, *(write_tools or [])]
         self.read_tools = [*self.policy.read_tools, *(read_tools or [])]
         self.audit = AuditLog(sink=audit_sink) if audit_sink is not None else AuditLog(audit_path)
-        self.kill_switch = kill_switch or KillSwitch(Path(audit_path).parent / "killswitch")
+        self.kill_switch = kill_switch or KillSwitch()
         self.block_reads_on_kill = block_reads_on_kill or self.policy.block_reads_on_kill
         self.redact_audit = self.policy.redact_audit if redact_audit is None else redact_audit
         self.run_id = run_id

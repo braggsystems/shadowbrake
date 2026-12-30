@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from shadowbrake import KillSwitch, KillSwitchActiveError
+from shadowbrake import ConfigurationError, Harness, KillSwitch, KillSwitchActiveError
 from shadowbrake._io import atomic_write_text
-from shadowbrake.killswitch import DEFAULT_KILL_PATH
+from shadowbrake.killswitch import DEFAULT_KILL_PATH, default_kill_path
 
 from .conftest import Paths, shadow_of
 
@@ -105,8 +105,49 @@ def test_permission_error_fails_closed(paths: Paths, monkeypatch: pytest.MonkeyP
         assert ks.is_active()
 
 
-def test_default_path() -> None:
-    assert KillSwitch().path == Path(DEFAULT_KILL_PATH)
+def test_default_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert KillSwitch().path == tmp_path / "default-killswitch"
+    monkeypatch.delenv("SHADOWBRAKE_KILL_PATH")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    expected = tmp_path / "home" / ".shadowbrake" / "killswitch"
+    assert KillSwitch().path == expected
+    assert default_kill_path() == expected
+    assert DEFAULT_KILL_PATH == "~/.shadowbrake/killswitch"
+
+
+def test_default_path_ignores_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent_dir = tmp_path / "agent"
+    ops_dir = tmp_path / "ops"
+    agent_dir.mkdir()
+    ops_dir.mkdir()
+    monkeypatch.chdir(agent_dir)
+    agent = Harness(mode="live", audit_path=agent_dir / "audit.jsonl")
+
+    @agent.tool(mode="write")
+    def send(x: int) -> int:
+        return x
+
+    assert send(1) == 1
+    monkeypatch.chdir(ops_dir)
+    KillSwitch().trip("ops")
+    monkeypatch.chdir(agent_dir)
+    with pytest.raises(KillSwitchActiveError):
+        send(2)
+
+
+def test_relative_path_is_fixed_at_construction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    ks = KillSwitch("state/killswitch")
+    assert ks.path == tmp_path / "state" / "killswitch"
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.chdir(other)
+    ks.trip("later")
+    assert (tmp_path / "state" / "killswitch").exists()
 
 
 def test_atomic_write_cleans_up_on_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -121,3 +162,14 @@ def test_atomic_write_cleans_up_on_failure(tmp_path: Path, monkeypatch: pytest.M
         atomic_write_text(target, "two")
     assert target.read_text() == "one"
     assert [p.name for p in tmp_path.iterdir()] == ["state"]
+
+
+def test_default_path_without_home(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SHADOWBRAKE_KILL_PATH")
+
+    def no_home(self: Path) -> Path:
+        raise RuntimeError("no home")
+
+    monkeypatch.setattr(Path, "expanduser", no_home)
+    with pytest.raises(ConfigurationError, match="SHADOWBRAKE_KILL_PATH"):
+        default_kill_path()

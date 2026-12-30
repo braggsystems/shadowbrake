@@ -102,6 +102,7 @@ def server(tmp_path: Path) -> list[str]:
 
 
 def make_proxy(paths: Paths, server: list[str], **kwargs: Any) -> MCPShadowProxy:
+    kwargs.setdefault("kill_switch", KillSwitch(paths.kill))
     return MCPShadowProxy(server, audit_path=paths.audit, **kwargs)
 
 

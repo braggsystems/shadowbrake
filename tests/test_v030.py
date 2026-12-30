@@ -875,7 +875,9 @@ def test_mcp_sampling_end_to_end(paths: Paths) -> None:
         " flush=True)\n"
     )
     KillSwitch(paths.kill).trip("halt")
-    proxy = MCPShadowProxy([sys.executable, str(script)], audit_path=paths.audit)
+    proxy = MCPShadowProxy(
+        [sys.executable, str(script)], audit_path=paths.audit, kill_switch=KillSwitch(paths.kill)
+    )
     r, w = os.pipe()
     out = io.BytesIO()
     with os.fdopen(r, "rb") as stdin:

@@ -220,12 +220,7 @@ class Harness:
         elif kill_switch is not None:
             self.kill_switch = kill_switch
         else:
-            path = (
-                kill_switch_path
-                if kill_switch_path is not None
-                else self.audit_path.parent / "killswitch"
-            )
-            self.kill_switch = KillSwitch(path)
+            self.kill_switch = KillSwitch(kill_switch_path)
         self.block_reads_on_kill = block_reads_on_kill or self.policy.block_reads_on_kill
         self.redact_audit = self.policy.redact_audit if redact_audit is None else redact_audit
         self.policy._default_run.run_id = run_id or _new_run_id()

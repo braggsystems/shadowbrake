@@ -199,7 +199,7 @@ def test_invalid_configuration(paths: Paths) -> None:
 
 def test_defaults_and_new_run(paths: Paths) -> None:
     h = Harness(audit_path=paths.audit)
-    assert h.kill_switch.path == paths.kill
+    assert h.kill_switch.path == paths.root / "default-killswitch"
     first = h.run_id
     assert h.new_run() != first
     assert h.new_run("named") == "named"

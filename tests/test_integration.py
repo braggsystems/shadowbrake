@@ -31,7 +31,7 @@ def cli(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
         capture_output=True,
         text=True,
         cwd=cwd,
-        env=ENV,
+        env={**ENV, "SHADOWBRAKE_KILL_PATH": str(cwd / "killswitch")},
         timeout=30,
         check=False,
     )
@@ -59,7 +59,7 @@ class Session:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=root,
-            env=ENV,
+            env={**ENV, "SHADOWBRAKE_KILL_PATH": str(root / "killswitch")},
         )
 
     def send_raw(self, data: bytes) -> None:

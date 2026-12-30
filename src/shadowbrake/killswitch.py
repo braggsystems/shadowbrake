@@ -10,11 +10,29 @@ from typing import Any
 from .backends import FileKillSwitchBackend, KillSwitchBackend
 from .errors import ConfigurationError, KillSwitchActiveError
 
-__all__ = ["DEFAULT_KILL_PATH", "ENV_VAR", "KillSwitch"]
+__all__ = ["DEFAULT_KILL_PATH", "ENV_VAR", "PATH_ENV_VAR", "KillSwitch", "default_kill_path"]
 
-DEFAULT_KILL_PATH = ".shadowbrake/killswitch"
+DEFAULT_KILL_PATH = "~/.shadowbrake/killswitch"
 ENV_VAR = "SHADOWBRAKE_KILL"
+PATH_ENV_VAR = "SHADOWBRAKE_KILL_PATH"
 _FALSY = frozenset({"", "0", "false", "no", "off", "n", "f"})
+
+
+def default_kill_path() -> Path:
+    """Return the absolute kill-switch file used when no path or backend is given.
+
+    SHADOWBRAKE_KILL_PATH overrides the default ~/.shadowbrake/killswitch. The
+    result never depends on the current working directory, so an agent and the
+    shadowbrake CLI started from different folders share one switch.
+    """
+    raw = os.environ.get(PATH_ENV_VAR, "").strip() or DEFAULT_KILL_PATH
+    try:
+        expanded = Path(raw).expanduser()
+    except RuntimeError as exc:
+        raise ConfigurationError(
+            f"cannot resolve the home directory for {raw!r}; set {PATH_ENV_VAR} to an absolute path"
+        ) from exc
+    return Path(os.path.abspath(expanded))
 
 
 def _truthy(value: str | None) -> bool:
@@ -52,7 +70,7 @@ class KillSwitch:
         self.backend: KillSwitchBackend = (
             backend
             if backend is not None
-            else FileKillSwitchBackend(path if path is not None else DEFAULT_KILL_PATH)
+            else FileKillSwitchBackend(path if path is not None else default_kill_path())
         )
         self._file = self.backend if isinstance(self.backend, FileKillSwitchBackend) else None
         self.path: Path | None = self._file.path if self._file is not None else None
